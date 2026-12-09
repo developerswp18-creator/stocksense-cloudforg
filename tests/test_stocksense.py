@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from app import database, services
+from app import database, seed, services
 from app.services import DomainError
 from conftest import stock
 
@@ -87,7 +87,7 @@ def test_happy_low_stock_alert_and_reconcile(world):
 
 
 def test_happy_seeded_database(db):
-    assert database.seed_db() is True
+    assert seed.seed_db() is True
     assert services.list_products()["total"] == 12 and services.list_warehouses()["total"] == 3
     assert services.reconcile()["consistent"] is True
 
@@ -557,6 +557,64 @@ def test_pragmas_wal_busy_timeout_foreign_keys(db):
     assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
     assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
     conn.close()
+
+
+# =====================================================================================
+# EXTRA HOSTILE PROBES: junk filters, unbounded text, injection strings
+# =====================================================================================
+@pytest.mark.parametrize("kwargs", [
+    {"mtype": "DROP TABLE stock_movements"}, {"mtype": "inbound"}, {"ref_type": "bogus"},
+    {"date_from": "garbage"}, {"date_to": "2026-13-45"}, {"date_from": "2026-12-31", "date_to": "2026-01-01"},
+    {"limit": 0}, {"limit": -1}, {"offset": -1},
+])
+def test_extra_junk_movement_filters_are_422_not_silent_empty(stocked, kwargs):
+    expect(422, "VALIDATION_ERROR", services.list_movements, **kwargs)
+
+
+def test_extra_valid_filters_and_date_formats_work(stocked):
+    p = stocked["p1"]
+    assert services.list_movements(mtype="INBOUND", product_id=p)["total"] == 2
+    assert services.list_movements(date_from="2000-01-01", date_to="2999-01-01")["total"] == 2
+    assert services.list_movements(date_from="2000-01-01T00:00:00Z")["total"] == 2   # Z suffix accepted
+    assert services.list_movements(date_from="2999-01-01")["total"] == 0
+    assert services.list_movements(limit=10**9)["limit"] == 500                       # clamped, not unbounded
+
+
+@pytest.mark.parametrize("fn", [
+    lambda: services.create_product("S" * 65, "n"),
+    lambda: services.create_product("S", "n" * 201),
+    lambda: services.create_product("S", "n", "d" * 1001),
+    lambda: services.create_product("S", "n", None, "u" * 33),
+    lambda: services.create_product("   ", "n"),
+    lambda: services.create_product(None, "n"),
+    lambda: services.create_product("S", 123),
+    lambda: services.create_warehouse("C" * 33, "n"),
+    lambda: services.create_warehouse("C", "n", "l" * 201),
+])
+def test_extra_oversized_text_rejected_at_service_layer(db, fn):
+    expect(422, "VALIDATION_ERROR", fn)
+    assert services.list_products()["total"] == 0 and services.list_warehouses()["total"] == 0
+
+
+def test_extra_oversized_reason_note_and_customer_ref_rejected(stocked):
+    p, w1, w2 = stocked["p1"], stocked["w1"], stocked["w2"]
+    expect(422, "VALIDATION_ERROR", services.record_movement, "INBOUND", p, w1, 1, "r" * 501)
+    expect(422, "VALIDATION_ERROR", services.transfer_stock, p, w1, w2, 1, "n" * 501)
+    expect(422, "VALIDATION_ERROR", services.reserve_order, [{"product_id": p, "qty": 1}],
+           customer_ref="c" * 2_000_000)
+    assert stock(p, w1) == (100, 0) and services.list_orders()["total"] == 0
+
+
+def test_extra_sql_injection_strings_are_stored_as_data(stocked):
+    nasty = "x'); DROP TABLE products;--"
+    prod = services.create_product(nasty, nasty, nasty)
+    assert services.get_product(prod["id"])["sku"] == nasty
+    services.record_movement("INBOUND", stocked["p1"], stocked["w1"], 1, nasty)
+    o, _ = services.reserve_order([{"product_id": stocked["p1"], "qty": 1}], customer_ref=nasty,
+                                  idempotency_key=nasty)
+    assert o["customer_ref"] == nasty
+    assert services.list_products()["total"] == 3          # table intact
+    assert services.list_stock()["total"] == 2             # stocked fixture: 1 product at 2 warehouses
 
 
 # =====================================================================================

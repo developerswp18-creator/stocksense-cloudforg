@@ -21,16 +21,19 @@ flowchart LR
   S --> M[models.py<br/>DDL, triggers, row mappers, enums]
   R --> SC[schemas.py<br/>Pydantic request/response]
   D --> DB[(SQLite WAL file)]
+  Seed[seed.py<br/>sample data via ledger] --> S
   Main[main.py<br/>app factory, startup: init schema + seed, error handlers] --> R
+  Main --> Seed
 ```
 | Module | Responsibility |
 |---|---|
-| `database.py` | `connect()` applying PRAGMAs, `write_tx()` context manager (`BEGIN IMMEDIATE`, commit or rollback, bounded retry on `SQLITE_BUSY`), `read_conn()`, `init_db()`, `seed_db()` |
-| `models.py` | Schema DDL as strings, immutability triggers, enums (`MovementType`, `OrderStatus`), `Row -> dict` helpers |
+| `database.py` | `connect()` applying PRAGMAs, `write_tx()` context manager (`BEGIN IMMEDIATE`, commit or rollback, bounded retry on `SQLITE_BUSY`), `read_conn()`, `init_db()` with column migrations |
+| `models.py` | Schema DDL as strings, immutability triggers, enums (`MovementType`, `OrderStatus`), migration list |
+| `seed.py` | Sample warehouses, products and stock (written through the ledger), `seed_db()`, CLI `python -m app.seed [--reset]` |
 | `schemas.py` | Pydantic models with `json_schema_extra` examples |
 | `services.py` | All business logic. Each public function takes a connection or opens `write_tx()`. No HTTP types |
 | `routes.py` | One `APIRouter` per area, maps domain exceptions to HTTP |
-| `main.py` | FastAPI app, lifespan hook (init and seed), exception handlers, `/health` |
+| `main.py` | FastAPI app, lifespan hook (init, seed, optional expiry sweeper), exception handlers, `/health` |
 
 Domain exceptions (in `services.py`): `NotFound`, `InsufficientStock(details)`, `InvalidState`, `Conflict`, `IdempotencyMismatch`.
 

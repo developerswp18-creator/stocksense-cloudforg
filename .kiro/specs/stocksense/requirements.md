@@ -13,7 +13,7 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 - C1. Python 3.11+, FastAPI, SQLite (stdlib `sqlite3`).
 - C2. On every connection: `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`.
 - C3. Every mutating operation runs in one atomic transaction that takes the write lock up front (`BEGIN IMMEDIATE`) and uses guarded conditional updates. Concurrent requests must never oversell.
-- C4. Modules: `database.py`, `models.py`, `schemas.py`, `services.py`, `routes.py`, `main.py`.
+- C4. Modules: `database.py`, `models.py`, `schemas.py`, `services.py`, `routes.py`, `seed.py`, `main.py`.
 - C5. On startup the app creates the schema and seeds sample data if the database is empty. Seeding is idempotent.
 - C6. No UI.
 
@@ -67,6 +67,7 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 
 - R6.1 Consistent error body: `{"error": {"code": "...", "message": "...", "details": {...}}}`.
 - R6.2 Status codes: 201 created, 200 ok, 400 bad request (same-warehouse transfer), 404 not found, 409 conflict (insufficient stock, bad state, duplicate, version conflict), 422 validation (non-positive or non-integer quantities, missing reason), 503 lock contention.
+- R6.4 Unrecognised filter values (`type`, `ref_type`, malformed or inverted `date_from`/`date_to`) return 422, never a silent empty list. Free-text fields are length-bounded in the service layer as well as the HTTP schema.
 - R6.3 Filtering or querying by a product, warehouse, order or transfer id that does not exist returns 404, never an empty 200. Ids outside the 64-bit range are treated as not found (never a 500).
 
 ### R7. Bonus features (all required)

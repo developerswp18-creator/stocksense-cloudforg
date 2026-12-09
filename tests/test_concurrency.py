@@ -123,3 +123,53 @@ def test_reservations_and_transfers_compete_for_same_stock(world):
     assert a_av + a_rs + b_av + b_rs == 20
     reserved_ok = sum(1 for r in results if r[0] == "ok" and isinstance(r[1], tuple))
     assert a_rs + b_rs == reserved_ok == services.list_orders()["total"]
+
+
+# ------------------------------------------------------------------ multi-process (uvicorn --workers N)
+def _mp_reserve(args):
+    """Runs in a separate OS process: several threads, each reserving 1 unit."""
+    import os
+    from collections import Counter as _Counter
+    from concurrent.futures import ThreadPoolExecutor as _Pool
+
+    db_path, product_id, n_threads = args
+    os.environ["DB_PATH"] = db_path
+    from app import database as _db
+    from app import services as _svc
+
+    def one(_):
+        try:
+            _svc.reserve_order([{"product_id": product_id, "qty": 1}])
+            return "ok"
+        except _svc.DomainError as exc:
+            return exc.code
+        except _db.LockTimeout:
+            return "LOCK_TIMEOUT"
+        except Exception as exc:  # any sqlite 'database is locked' would land here
+            return f"CRASH:{type(exc).__name__}:{exc}"
+
+    with _Pool(n_threads) as pool:
+        return dict(_Counter(pool.map(one, range(n_threads))))
+
+
+def test_no_overselling_across_processes(world, tmp_path):
+    """4 OS processes x 13 threads = 52 simultaneous reservations against stock 10.
+
+    This is the deployment shape of `uvicorn --workers 4`: separate processes sharing one SQLite
+    file, so only the database's own locking (BEGIN IMMEDIATE + WAL) can protect the stock.
+    """
+    import multiprocessing
+    import os
+
+    p, w = world["p1"], world["w1"]
+    services.record_movement("INBOUND", p, w, 10)
+    db_path = os.environ["DB_PATH"]
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(4) as pool:
+        per_process = pool.map(_mp_reserve, [(db_path, p, 13)] * 4)
+    total = Counter()
+    for c in per_process:
+        total.update(c)
+    assert total == {"ok": 10, "INSUFFICIENT_STOCK": 42}, total
+    assert stock(p, w) == (0, 10)
+    assert services.list_orders()["total"] == 10

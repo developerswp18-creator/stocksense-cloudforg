@@ -1,5 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# SQLite database files. Never commit them, so a fresh clone always auto-seeds a clean database on first start.
 *.db
 *.db-wal
 *.db-shm
-__pycache__/
-.pytest_cache/
+*.db-journal
+*.sqlite
+*.sqlite3
+
+# Local config / OS noise
+.env
+.DS_Store
+Thumbs.db

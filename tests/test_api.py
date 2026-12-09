@@ -115,4 +115,4 @@ def test_ttl_sweep_and_if_match(client):
     stale = client.put("/stock/1/1/threshold", json={"reorder_threshold": 13}, headers={"If-Match": str(lvl["version"])})
     assert stale.status_code == 409 and stale.json()["error"]["code"] == "VERSION_CONFLICT"
     assert client.put("/stock/1/1/threshold", json={"reorder_threshold": 13},
-                      headers={"If-Match": "abc"}).status_code == 422
+                      headers={"If-Match": "abc"}).status_code == 400
