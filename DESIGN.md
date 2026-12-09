@@ -25,6 +25,7 @@ The brief uses some generic names. The code uses these:
 ```mermaid
 flowchart LR
   Client --> R["routes.py<br/>HTTP, status codes, OpenAPI examples"]
+  UI["static/index.html<br/>Command-Center dashboard, served at GET /"] --> R
   R --> SC["schemas.py<br/>Pydantic validation"]
   R --> S["services.py<br/>business rules, one transaction per request"]
   S --> D["database.py<br/>PRAGMAs, write_tx, read_conn"]

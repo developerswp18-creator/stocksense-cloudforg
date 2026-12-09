@@ -4,14 +4,18 @@ import logging
 import os
 import sqlite3
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from . import database, routes, seed, services
 
 log = logging.getLogger("stocksense")
+
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
 DESCRIPTION = """
 Multi-warehouse inventory engine.
@@ -101,6 +105,14 @@ def create_app() -> FastAPI:
 
     for router in routes.ALL_ROUTERS:
         app.include_router(router)
+
+    # Command-Center dashboard: a static page that talks to the API above. Swagger stays at /docs.
+    if STATIC_DIR.is_dir():
+        app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+
+        @app.get("/", include_in_schema=False)
+        def dashboard():
+            return FileResponse(STATIC_DIR / "index.html")
     return app
 
 
