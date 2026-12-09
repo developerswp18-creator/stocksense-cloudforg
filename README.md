@@ -7,15 +7,23 @@ idempotent order requests and low-stock alerts. FastAPI + SQLite (WAL).
 |---|---|
 | Design, diagrams, concurrency proof | **[DESIGN.md](DESIGN.md)** |
 | Requirements, plan, milestones | [`.kiro/specs/stocksense/`](.kiro/specs/stocksense) |
-| Live concurrency proof | [`stress_test.py`](stress_test.py) |
+| Live concurrency proof | [`stress_test.py`](stress_test.py) and the dashboard's Stress Arena |
+| Live dashboard | **http://127.0.0.1:8000/** (after starting the server) |
 
 ## Quick start (one command)
 
 ```bash
-pip install -r requirements.txt && uvicorn main:app --reload
+python -m pip install -r requirements.txt && python -m uvicorn main:app --reload
 ```
 
-Then open **http://localhost:8000/docs** (Swagger UI). Requires Python 3.11+.
+Then open:
+
+| URL | What |
+|---|---|
+| **http://127.0.0.1:8000/** | **Live Command-Center dashboard** |
+| http://127.0.0.1:8000/docs | Swagger UI (every endpoint, with examples) |
+
+Requires Python 3.11 or newer. Everything is invoked as `python -m ...`, so it works even when Python's `Scripts` folder is not on your `PATH` (common on Windows).
 
 Prefer a launcher that creates a virtual environment for you?
 
@@ -24,7 +32,30 @@ Prefer a launcher that creates a virtual environment for you?
 run.bat         # Windows
 ```
 
-Both install the requirements and start the server on port 8000 (`PORT=9000 ./run.sh` to change it).
+Both create `.venv`, run `python -m pip install -r requirements.txt`, run the test suite (`python -m pytest -q`, about 2 seconds; a failure is reported but does not block startup), then start
+`python -m uvicorn main:app --host 0.0.0.0 --port 8000`. Options: `PORT=9000`, `SKIP_TESTS=1`, `SKIP_INSTALL=1`, and `--reload` is passed through.
+
+## Live Command-Center dashboard
+
+Open **http://127.0.0.1:8000/** for a dark-mode operations console built on the same API you see in Swagger. No setup, no ids to type: every dropdown is filled from the live data.
+
+| Area | What judges can do |
+|---|---|
+| **KPI cards** | Total SKUs, available units, reserved units, and a **Low-Stock Alerts** counter that pulses red while any level is at or below its reorder point. *Refresh Data* (and a 15 s auto-refresh) re-reads everything. |
+| **Charts** | Stacked bar of available vs reserved stock per warehouse, and a breakdown of every ledger movement type (IN, OUT, ADJUSTMENT, plus reserve, release, fulfil and transfers). |
+| **Live Inventory** | Searchable table with a visual stock bar (available, reserved, reorder-point tick) and LOW / OUT badges. |
+| **Immutable Audit Log** | The append-only movement ledger, newest first, with the stock deltas of each entry and the order or transfer that caused it. |
+| **Active Reservations** | Open orders with one-click **Fulfill** and **Cancel**. |
+| **Reserve Order** | Product, quantity, preferred warehouse, an auto-generated idempotency key, and **Replay Same Key**: press it and the server answers `200` with the same order and deducts nothing a second time. |
+| **Stock Movement** | Incoming, Outgoing or Adjustment (a reason is required for adjustments). |
+| **Atomic Transfer** | Source to destination warehouse in one transaction. Try the same warehouse on both sides to see the `400`. |
+| **Concurrency Stress Arena** | Pick a product and a number of parallel requests (default 25), press **Launch Race Condition Test**. Every request is released together through `Promise.all` and each renders a tile: green `201 Reserved` or red `409 Conflict - Oversell Prevented`. The verdict compares the result with the stock that actually existed and runs the ledger reconcile. By default the test reservations are cancelled afterwards, so your data is restored. |
+| **Toasts** | Every action reports the HTTP status and the API's message. |
+
+Notes:
+- The page loads Tailwind CSS, Chart.js and Lucide icons from public CDNs, so the browser needs internet access. Without it the dashboard still works but looks unstyled and shows a message instead of the charts.
+- Browsers open about 6 connections per host over HTTP/1.1, so the Arena's burst reaches the server in waves. `stress_test.py` (below) fires a true simultaneous burst.
+- Open the dashboard from the server (`/`), not by double-clicking the HTML file, because it calls the API on the same origin.
 
 ## The database seeds itself
 
@@ -60,7 +91,11 @@ Seeding runs only when the database has no products, so restarting never duplica
 ledger (`INBOUND` movements), so `GET /stock/reconcile` is consistent from the first request.
 To start over: stop the server, delete `stocksense.db*` (or run `python -m app.seed --reset`) and start again.
 
-## Try it in 60 seconds from Swagger
+## Try it in 60 seconds
+
+**From the dashboard (`/`):** open the *Stress Arena* tab, pick *HD Webcam*, press **Launch Race Condition Test**, and watch exactly as many green tiles as there are units in stock. Then use *Reserve Order* and **Replay Same Key**.
+
+**From Swagger (`/docs`):**
 
 1. Open `/docs`, expand **Orders & Reservations**, `POST /orders`, click *Try it out*.
 2. Pick the example **split_across_warehouses** and execute. 60 mice are reserved from two warehouses (`201`, see `allocations` in the response).
@@ -299,8 +334,14 @@ All errors share one shape: `{"error": {"code": "INSUFFICIENT_STOCK", "message":
 
 ### Unit and concurrency tests
 
+**Full suite: `170 passed`** (`python -m pytest -q`, run with all dependencies installed). The 170 tests are 159 engine, concurrency
+and edge-case tests, plus 11 HTTP-level tests (9 in `tests/test_api.py`, 2 in `tests/test_stocksense.py`) that need FastAPI.
+
+The log below was captured in an offline build sandbox where FastAPI could not be installed, so those HTTP-level tests were skipped there
+(the `3 skipped` lines: 1 whole module and 2 tests). The 159 that ran all passed:
+
 ```text
-$ pytest -q -rs
+$ python -m pytest -q -rs
 ........................................................................ [ 44%]
 ........................................................................ [ 89%]
 .ss..............                                                        [100%]
@@ -311,13 +352,11 @@ SKIPPED [1] tests/test_stocksense.py:668: could not import 'fastapi': No module 
 159 passed, 3 skipped in 1.73s
 ```
 
-The 3 skips are the HTTP-level tests; they run automatically wherever FastAPI is installed.
-
 <details>
 <summary>Every test case (click to expand)</summary>
 
 ```text
-$ pytest -v
+$ python -m pytest -v
 tests/test_concurrency.py::test_no_overselling_50_threads_stock_10 PASSED
 tests/test_concurrency.py::test_no_overselling_with_mixed_quantities PASSED
 tests/test_concurrency.py::test_no_overselling_across_warehouses PASSED
@@ -485,6 +524,11 @@ tests/test_stretch.py::test_bulk_inbound_rejects_malformed_files[a,b\n1,2\n] PAS
 
 ### Live concurrency stress test
 
+**Summary:** 50 simultaneous reservations against 10 units gave exactly **10 x `201` and 40 x `409`**, ending at `available_qty=0`,
+`reserved_qty=10`, with zero "database is locked" errors. 20 simultaneous two-way transfers kept total stock at exactly **100**.
+25 consecutive rounds passed 450 of 450 checks, and replacing `BEGIN IMMEDIATE` with a plain `BEGIN` makes the script fail, so a pass means something.
+The same race can be launched from the dashboard's *Stress Arena* tab.
+
 `stress_test.py` fires 50 simultaneous reservations at 10 units of stock, then 20 simultaneous two-way transfers, and checks
 that nothing was oversold, lost or invented.
 
@@ -543,8 +587,8 @@ $ python stress_test.py
 > your machine:
 >
 > ```bash
-> uvicorn main:app --port 8000          # terminal 1 (add --workers 4 to stress cross-process locking)
-> python stress_test.py --rounds 10     # terminal 2
+> python -m uvicorn main:app --port 8000   # terminal 1 (add --workers 4 to stress cross-process locking)
+> python stress_test.py --rounds 10        # terminal 2
 > ```
 >
 > As a check that the test can fail, replacing `BEGIN IMMEDIATE` with a plain `BEGIN` made this script report errors and exit with code 1.
@@ -570,6 +614,7 @@ Full reasoning, the sequence diagram, the invariants (`available + reserved = ph
 | Low-stock alerts | `/alerts/low-stock`, `low_stock` flag on `/stock` |
 | Idempotent reservations | `Idempotency-Key` header or `idempotency_key` field on `POST /orders` |
 | Swagger with examples | `/docs` |
+| Operations dashboard | `/` (Command Center: KPIs, charts, ledger, reservations, action forms, Stress Arena) |
 | Tests and ER / architecture design | `tests/`, [DESIGN.md](DESIGN.md) |
 | Extras | reservation expiry (`ttl_seconds`, `/orders/sweep`), optimistic `If-Match`, CSV bulk inbound, `/stock/reconcile` |
 
@@ -584,9 +629,11 @@ app/
   routes.py     HTTP layer, status codes, OpenAPI docs
   seed.py       sample data (auto-run on startup, or: python -m app.seed [--reset])
   main.py       app factory, startup, error handlers
-main.py         shim so that `uvicorn main:app` works from the repo root
+static/
+  index.html    the Command-Center dashboard (single file; Tailwind, Chart.js and Lucide from CDNs)
+main.py         shim so that `python -m uvicorn main:app` works from the repo root
 stress_test.py  live-server concurrency proof (asyncio + httpx)
-run.sh, run.bat launchers
+run.sh, run.bat launchers (venv, pip, tests, server on port 8000)
 tests/          pytest suite
 DESIGN.md       diagrams, concurrency strategy, invariants, complexity
 ```
@@ -601,3 +648,4 @@ DESIGN.md       diagrams, concurrency strategy, invariants, complexity
 
 SQLite serialises writes, so write throughput is bounded by one writer; for multiple application servers, move to PostgreSQL with
 `SELECT ... FOR UPDATE` (see DESIGN.md section 10). The database file must be on a local disk (WAL requirement).
+The dashboard needs internet access for its three CDN libraries; the API and Swagger do not.

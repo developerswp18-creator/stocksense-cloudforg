@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # STOCKSENSE launcher for Linux / macOS: creates a virtualenv, installs requirements, starts the API on port 8000.
 #
-#   ./run.sh              start the server
+#   ./run.sh              install, run the test suite, start the server
 #   ./run.sh --reload     start with auto-reload (development)
 #   PORT=9000 ./run.sh    use another port
+#   SKIP_TESTS=1 ./run.sh skip the test run (faster start)
+#   SKIP_INSTALL=1 ./run.sh   skip pip (already installed / offline)
+#
+# Everything runs as "python -m ...", so nothing depends on a Scripts/bin directory being on PATH.
 #
 # On first start the database (stocksense.db) is created and seeded with sample products and warehouses.
 # Delete stocksense.db* (or run: python -m app.seed --reset) to start from a fresh seed.
@@ -47,7 +51,18 @@ if ! python -c "import uvicorn, fastapi" >/dev/null 2>&1; then
   exit 1
 fi
 
+# --- test suite (about 2 seconds). A failure is reported but does not stop the server from starting.
+if [ "${SKIP_TESTS:-0}" != "1" ]; then
+  echo ">> Running tests: python -m pytest -q"
+  if python -m pytest -q; then
+    echo ">> Tests passed"
+  else
+    echo ">> WARNING: some tests failed (see above). Starting the server anyway." >&2
+  fi
+fi
+
 echo ">> Starting STOCKSENSE on http://localhost:${PORT}"
-echo ">> Swagger UI:  http://localhost:${PORT}/docs"
+echo ">> Command Center:  http://127.0.0.1:${PORT}/"
+echo ">> Swagger UI:      http://127.0.0.1:${PORT}/docs"
 echo ">> Press Ctrl+C to stop"
 exec python -m uvicorn main:app --host "$HOST" --port "$PORT" "$@"

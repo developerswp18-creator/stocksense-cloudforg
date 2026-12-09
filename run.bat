@@ -1,9 +1,13 @@
 @echo off
 rem STOCKSENSE launcher for Windows: creates a virtualenv, installs requirements, starts the API on port 8000.
 rem
-rem   run.bat              start the server
+rem   run.bat              install, run the test suite, start the server
 rem   run.bat --reload     start with auto-reload (development)
 rem   set PORT=9000 ^& run.bat   use another port
+rem   set SKIP_TESTS=1 ^& run.bat     skip the test run (faster start)
+rem   set SKIP_INSTALL=1 ^& run.bat   skip pip (already installed / offline)
+rem
+rem Everything runs as "python -m ...", so nothing depends on the Scripts folder being on PATH.
 rem
 rem On first start the database (stocksense.db) is created and seeded with sample products and warehouses.
 rem Delete stocksense.db* (or run: python -m app.seed --reset) to start from a fresh seed.
@@ -46,8 +50,20 @@ if not "%SKIP_INSTALL%"=="1" (
     if errorlevel 1 goto :fail
 )
 
+rem --- test suite (about 2 seconds). A failure is reported but does not stop the server from starting.
+if not "%SKIP_TESTS%"=="1" (
+    echo ^>^> Running tests: python -m pytest -q
+    ".venv\Scripts\python.exe" -m pytest -q
+    if errorlevel 1 (
+        echo ^>^> WARNING: some tests failed ^(see above^). Starting the server anyway.
+    ) else (
+        echo ^>^> Tests passed
+    )
+)
+
 echo ^>^> Starting STOCKSENSE on http://localhost:%PORT%
-echo ^>^> Swagger UI:  http://localhost:%PORT%/docs
+echo ^>^> Command Center:  http://127.0.0.1:%PORT%/
+echo ^>^> Swagger UI:      http://127.0.0.1:%PORT%/docs
 echo ^>^> Press Ctrl+C to stop
 ".venv\Scripts\python.exe" -m uvicorn main:app --host 0.0.0.0 --port %PORT% %*
 goto :eof

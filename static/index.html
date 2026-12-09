@@ -1,0 +1,707 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>STOCKSENSE Command Center</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2310b981'/%3E%3Cpath d='M8 21l5-6 4 4 7-9' stroke='%23022c22' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+  <style>
+    /* Base styles so the page stays readable even if a CDN is unreachable */
+    html, body { background: #020617; color: #e2e8f0; }
+    body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .tab-btn { border-bottom: 2px solid transparent; color: #94a3b8; }
+    .tab-btn:hover { color: #e2e8f0; }
+    .tab-btn.tab-active { color: #34d399; border-bottom-color: #34d399; }
+    .seg-btn.seg-active { background: #059669; color: #fff; border-color: #059669; }
+    .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+    .scroll-thin::-webkit-scrollbar-thumb { background: #1e293b; border-radius: 8px; }
+    .tile { transition: transform .15s ease, background-color .15s ease; }
+    .tile.pop { animation: pop .25s ease; }
+    @keyframes pop { 0% { transform: scale(.6); } 100% { transform: scale(1); } }
+    .toast-enter { animation: slidein .2s ease-out; }
+    @keyframes slidein { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+    select, input { color-scheme: dark; }
+    #refresh.is-loading svg { animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+  </style>
+</head>
+<body class="bg-slate-950 text-slate-200 min-h-screen antialiased">
+
+<!-- toasts -->
+<div id="toasts" class="fixed top-4 right-4 z-50 flex flex-col gap-2 w-[22rem] max-w-[92vw] pointer-events-none"></div>
+
+<!-- header -->
+<header class="border-b border-slate-800 bg-slate-950/90 backdrop-blur sticky top-0 z-40">
+  <div class="max-w-screen-2xl mx-auto px-4 py-3 flex items-center gap-4">
+    <div class="flex items-center gap-3">
+      <div class="h-9 w-9 rounded-lg bg-emerald-500 flex items-center justify-center text-slate-950"><i data-lucide="boxes" class="h-5 w-5"></i></div>
+      <div>
+        <h1 class="text-base font-semibold leading-tight">STOCKSENSE <span class="text-slate-500 font-normal">Command Center</span></h1>
+        <p class="text-xs text-slate-500">Multi-warehouse inventory engine, oversell-proof by design</p>
+      </div>
+    </div>
+    <div class="ml-auto flex items-center gap-3 text-sm">
+      <span id="health" class="hidden sm:flex items-center gap-2 text-slate-400"><span id="health-dot" class="h-2 w-2 rounded-full bg-slate-600"></span><span id="health-text">connecting</span></span>
+      <label class="hidden md:flex items-center gap-2 text-slate-400 cursor-pointer select-none"><input id="auto" type="checkbox" checked class="accent-emerald-500"> Auto-refresh 15s</label>
+      <a href="/docs" target="_blank" rel="noopener" class="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-800 text-slate-300 hover:bg-slate-900"><i data-lucide="book-open" class="h-4 w-4"></i> API docs</a>
+      <button id="refresh" class="flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium"><i data-lucide="refresh-cw" class="h-4 w-4"></i> Refresh Data</button>
+    </div>
+  </div>
+</header>
+
+<main class="max-w-screen-2xl mx-auto px-4 py-5 space-y-5">
+
+  <!-- KPI cards -->
+  <section class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div class="flex items-center justify-between text-slate-400 text-xs uppercase tracking-wide"><span>Total SKUs</span><i data-lucide="package" class="h-4 w-4"></i></div>
+      <div id="kpi-skus" class="mt-2 text-3xl font-semibold tabular-nums">-</div>
+      <div id="kpi-skus-sub" class="text-xs text-slate-500 mt-1">&nbsp;</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div class="flex items-center justify-between text-slate-400 text-xs uppercase tracking-wide"><span>Total Available Units</span><i data-lucide="circle-check" class="h-4 w-4 text-emerald-400"></i></div>
+      <div id="kpi-avail" class="mt-2 text-3xl font-semibold tabular-nums text-emerald-400">-</div>
+      <div class="text-xs text-slate-500 mt-1">sellable right now</div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div class="flex items-center justify-between text-slate-400 text-xs uppercase tracking-wide"><span>Total Reserved Units</span><i data-lucide="lock" class="h-4 w-4 text-amber-400"></i></div>
+      <div id="kpi-resv" class="mt-2 text-3xl font-semibold tabular-nums text-amber-400">-</div>
+      <div id="kpi-resv-sub" class="text-xs text-slate-500 mt-1">held for open orders</div>
+    </div>
+    <div id="kpi-low-card" class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div id="kpi-low-head" class="flex items-center justify-between text-slate-400 text-xs uppercase tracking-wide"><span>Low-Stock Alerts</span><i data-lucide="triangle-alert" class="h-4 w-4"></i></div>
+      <div id="kpi-low" class="mt-2 text-3xl font-semibold tabular-nums">-</div>
+      <div class="text-xs text-slate-500 mt-1">at or below reorder point</div>
+    </div>
+  </section>
+
+  <!-- charts -->
+  <section class="grid lg:grid-cols-2 gap-4">
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div class="flex items-center justify-between mb-3"><h2 class="text-sm font-medium text-slate-300">Stock per warehouse <span class="text-slate-500 font-normal">available vs reserved</span></h2></div>
+      <div class="relative h-56"><canvas id="chart-stock"></canvas></div>
+    </div>
+    <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
+      <div class="flex items-center justify-between mb-3"><h2 class="text-sm font-medium text-slate-300">Stock movements <span class="text-slate-500 font-normal">all-time ledger entries by type</span></h2></div>
+      <div class="relative h-56"><canvas id="chart-moves"></canvas></div>
+    </div>
+  </section>
+
+  <!-- main grid -->
+  <section class="grid lg:grid-cols-12 gap-5">
+
+    <!-- LEFT: inventory / audit / reservations -->
+    <div class="lg:col-span-7 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col min-h-[34rem]">
+      <div class="flex items-center gap-1 px-4 pt-3 border-b border-slate-800 overflow-x-auto">
+        <button class="tab-btn tab-active px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="left" data-tab="inventory"><i data-lucide="warehouse" class="h-4 w-4"></i> Live Inventory</button>
+        <button class="tab-btn px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="left" data-tab="audit"><i data-lucide="scroll-text" class="h-4 w-4"></i> Immutable Audit Log</button>
+        <button class="tab-btn px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="left" data-tab="reservations"><i data-lucide="shopping-cart" class="h-4 w-4"></i> Active Reservations <span id="resv-count" class="ml-1 text-xs rounded-full bg-slate-800 px-2 py-0.5">0</span></button>
+      </div>
+
+      <div data-panelgroup="left" data-panel="inventory" class="flex-1 flex flex-col">
+        <div class="p-4 pb-2 flex items-center gap-3">
+          <div class="relative flex-1">
+            <i data-lucide="search" class="h-4 w-4 absolute left-3 top-2.5 text-slate-500"></i>
+            <input id="inv-search" type="search" placeholder="Search SKU, product or warehouse..." class="w-full rounded-md bg-slate-950 border border-slate-800 pl-9 pr-3 py-2 text-sm placeholder-slate-600 focus:outline-none focus:border-emerald-600">
+          </div>
+          <label class="flex items-center gap-2 text-xs text-slate-400 whitespace-nowrap cursor-pointer"><input id="inv-low-only" type="checkbox" class="accent-red-500"> Low stock only</label>
+        </div>
+        <div class="overflow-auto scroll-thin max-h-[30rem] px-2 pb-2">
+          <table class="w-full text-sm">
+            <thead class="sticky top-0 bg-slate-900 text-xs uppercase text-slate-500">
+              <tr><th class="text-left font-medium px-3 py-2">Product</th><th class="text-left font-medium px-3 py-2">Warehouse</th><th class="text-right font-medium px-3 py-2">Avail</th><th class="text-right font-medium px-3 py-2">Resv</th><th class="font-medium px-3 py-2 w-40 text-left">Stock level</th><th class="text-left font-medium px-3 py-2">Status</th></tr>
+            </thead>
+            <tbody id="inv-body"></tbody>
+          </table>
+          <p id="inv-empty" class="hidden text-center text-slate-500 text-sm py-10">No stock levels match.</p>
+        </div>
+        <div class="px-4 py-2 border-t border-slate-800 text-xs text-slate-500 flex flex-wrap gap-4">
+          <span class="flex items-center gap-1.5"><span class="h-2 w-3 rounded-sm bg-emerald-500"></span>available</span>
+          <span class="flex items-center gap-1.5"><span class="h-2 w-3 rounded-sm bg-amber-500"></span>reserved</span>
+          <span class="flex items-center gap-1.5"><span class="h-3 w-0.5 bg-slate-200"></span>reorder threshold</span>
+        </div>
+      </div>
+
+      <div data-panelgroup="left" data-panel="audit" class="hidden flex-1 flex-col">
+        <div class="px-4 py-3 text-xs text-slate-500 flex items-center gap-2"><i data-lucide="shield-check" class="h-4 w-4 text-emerald-400"></i> Append-only: the database itself rejects UPDATE and DELETE on this ledger. Newest 60 entries.</div>
+        <div class="overflow-auto scroll-thin max-h-[30rem] px-2 pb-2">
+          <table class="w-full text-sm">
+            <thead class="sticky top-0 bg-slate-900 text-xs uppercase text-slate-500">
+              <tr><th class="text-left font-medium px-3 py-2">#</th><th class="text-left font-medium px-3 py-2">Time</th><th class="text-left font-medium px-3 py-2">Type</th><th class="text-left font-medium px-3 py-2">Product @ WH</th><th class="text-right font-medium px-3 py-2">&Delta; avail</th><th class="text-right font-medium px-3 py-2">&Delta; resv</th><th class="text-left font-medium px-3 py-2">Reason / ref</th></tr>
+            </thead>
+            <tbody id="audit-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div data-panelgroup="left" data-panel="reservations" class="hidden flex-1 flex-col">
+        <div class="px-4 py-3 text-xs text-slate-500">Open orders holding stock. <b class="text-slate-300">Fulfill</b> ships the reserved units. <b class="text-slate-300">Cancel</b> releases them back to available.</div>
+        <div id="resv-list" class="overflow-auto scroll-thin max-h-[30rem] px-4 pb-4 space-y-3"></div>
+      </div>
+    </div>
+
+    <!-- RIGHT: action studio -->
+    <div class="lg:col-span-5 rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col">
+      <div class="flex items-center gap-1 px-4 pt-3 border-b border-slate-800 overflow-x-auto">
+        <button class="tab-btn tab-active px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="right" data-tab="reserve"><i data-lucide="shopping-bag" class="h-4 w-4"></i> Reserve Order</button>
+        <button class="tab-btn px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="right" data-tab="movement"><i data-lucide="arrow-left-right" class="h-4 w-4"></i> Stock Movement</button>
+        <button class="tab-btn px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="right" data-tab="transfer"><i data-lucide="truck" class="h-4 w-4"></i> Atomic Transfer</button>
+        <button class="tab-btn px-3 py-2 text-sm font-medium flex items-center gap-1.5 whitespace-nowrap" data-tabgroup="right" data-tab="arena"><i data-lucide="zap" class="h-4 w-4"></i> Stress Arena</button>
+      </div>
+
+      <!-- 1. reserve -->
+      <div data-panelgroup="right" data-panel="reserve" class="p-4 space-y-3">
+        <p class="text-xs text-slate-500">Reserves stock all-or-nothing. If one warehouse is short, the order is split across warehouses automatically.</p>
+        <div><label class="block text-xs text-slate-400 mb-1" for="rs-product">Product</label><select id="rs-product" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        <div class="grid grid-cols-2 gap-3">
+          <div><label class="block text-xs text-slate-400 mb-1" for="rs-qty">Quantity</label><input id="rs-qty" type="number" min="1" step="1" value="2" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+          <div><label class="block text-xs text-slate-400 mb-1" for="rs-wh">Preferred warehouse</label><select id="rs-wh" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        </div>
+        <div>
+          <label class="block text-xs text-slate-400 mb-1" for="rs-key">Idempotency key <span class="text-slate-600">(sent as Idempotency-Key header)</span></label>
+          <div class="flex gap-2"><input id="rs-key" readonly placeholder="generated when you reserve" class="flex-1 rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-xs font-mono text-slate-400"><button id="rs-newkey" type="button" title="Preview a new key" class="px-2.5 rounded-md border border-slate-800 text-slate-400 hover:bg-slate-800"><i data-lucide="shuffle" class="h-4 w-4"></i></button></div>
+        </div>
+        <div class="flex gap-2 pt-1">
+          <button id="rs-submit" class="flex-1 flex items-center justify-center gap-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2"><i data-lucide="lock" class="h-4 w-4"></i> Reserve stock</button>
+          <button id="rs-replay" disabled class="flex-1 flex items-center justify-center gap-2 rounded-md border border-sky-700 text-sky-300 hover:bg-sky-950 font-medium py-2 disabled:opacity-40 disabled:cursor-not-allowed"><i data-lucide="repeat" class="h-4 w-4"></i> Replay Same Key</button>
+        </div>
+        <p class="text-xs text-slate-500">Reserve once, then press <b class="text-slate-300">Replay Same Key</b>: the server answers <code class="text-sky-300">200</code> with the <b class="text-slate-300">same order</b> and deducts nothing a second time.</p>
+        <div id="rs-result" class="hidden rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm"></div>
+      </div>
+
+      <!-- 2. movement -->
+      <div data-panelgroup="right" data-panel="movement" class="hidden p-4 space-y-3">
+        <div class="grid grid-cols-3 gap-2" id="mv-types">
+          <button type="button" data-mv="INBOUND" class="seg-btn seg-active rounded-md border border-slate-800 py-2 text-sm flex items-center justify-center gap-1.5"><i data-lucide="arrow-down-to-line" class="h-4 w-4"></i> Incoming</button>
+          <button type="button" data-mv="OUTBOUND" class="seg-btn rounded-md border border-slate-800 py-2 text-sm flex items-center justify-center gap-1.5"><i data-lucide="arrow-up-from-line" class="h-4 w-4"></i> Outgoing</button>
+          <button type="button" data-mv="ADJUSTMENT" class="seg-btn rounded-md border border-slate-800 py-2 text-sm flex items-center justify-center gap-1.5"><i data-lucide="sliders-horizontal" class="h-4 w-4"></i> Adjustment</button>
+        </div>
+        <div><label class="block text-xs text-slate-400 mb-1" for="mv-product">Product</label><select id="mv-product" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        <div class="grid grid-cols-2 gap-3">
+          <div><label class="block text-xs text-slate-400 mb-1" for="mv-wh">Warehouse</label><select id="mv-wh" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+          <div><label class="block text-xs text-slate-400 mb-1" for="mv-qty" id="mv-qty-label">Quantity</label><input id="mv-qty" type="number" step="1" value="10" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+        </div>
+        <div><label class="block text-xs text-slate-400 mb-1" for="mv-reason">Reason <span id="mv-reason-req" class="text-slate-600">(optional)</span></label><input id="mv-reason" maxlength="500" placeholder="e.g. PO-2026-118" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+        <p id="mv-hint" class="text-xs text-slate-500"></p>
+        <button id="mv-submit" class="w-full flex items-center justify-center gap-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2"><i data-lucide="save" class="h-4 w-4"></i> Record movement</button>
+      </div>
+
+      <!-- 3. transfer -->
+      <div data-panelgroup="right" data-panel="transfer" class="hidden p-4 space-y-3">
+        <p class="text-xs text-slate-500">Moves <b class="text-slate-300">available</b> stock between warehouses in one atomic transaction. If any step fails, nothing changes.</p>
+        <div><label class="block text-xs text-slate-400 mb-1" for="tf-product">Product</label><select id="tf-product" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        <div class="grid grid-cols-[1fr_auto_1fr] items-end gap-2">
+          <div><label class="block text-xs text-slate-400 mb-1" for="tf-from">From</label><select id="tf-from" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+          <div class="pb-2 text-slate-500"><i data-lucide="arrow-right" class="h-5 w-5"></i></div>
+          <div><label class="block text-xs text-slate-400 mb-1" for="tf-to">To</label><select id="tf-to" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        </div>
+        <div class="grid grid-cols-2 gap-3">
+          <div><label class="block text-xs text-slate-400 mb-1" for="tf-qty">Quantity</label><input id="tf-qty" type="number" min="1" step="1" value="5" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+          <div><label class="block text-xs text-slate-400 mb-1" for="tf-note">Note</label><input id="tf-note" maxlength="500" placeholder="optional" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+        </div>
+        <p id="tf-hint" class="text-xs text-slate-500"></p>
+        <button id="tf-submit" class="w-full flex items-center justify-center gap-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-medium py-2"><i data-lucide="truck" class="h-4 w-4"></i> Transfer stock</button>
+      </div>
+
+      <!-- 4. arena -->
+      <div data-panelgroup="right" data-panel="arena" class="hidden p-4 space-y-3">
+        <p class="text-xs text-slate-500">Fires many reservation requests of <b class="text-slate-300">1 unit</b> at the same moment, each with its own idempotency key. The engine must reserve exactly what exists and reject the rest.</p>
+        <div><label class="block text-xs text-slate-400 mb-1" for="ar-product">Product</label><select id="ar-product" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+        <div class="grid grid-cols-2 gap-3">
+          <div><label class="block text-xs text-slate-400 mb-1" for="ar-wh">Preferred warehouse</label><select id="ar-wh" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></select></div>
+          <div><label class="block text-xs text-slate-400 mb-1" for="ar-n">Parallel requests</label><input id="ar-n" type="number" min="2" max="200" step="1" value="25" class="w-full rounded-md bg-slate-950 border border-slate-800 px-3 py-2 text-sm focus:outline-none focus:border-emerald-600"></div>
+        </div>
+        <label class="flex items-center gap-2 text-xs text-slate-400 cursor-pointer select-none"><input id="ar-cleanup" type="checkbox" checked class="accent-emerald-500"> Cancel the test reservations afterwards (restores your stock)</label>
+        <div id="ar-capacity" class="text-xs rounded-md border border-slate-800 bg-slate-950 px-3 py-2 text-slate-400"></div>
+        <button id="ar-launch" class="w-full flex items-center justify-center gap-2 rounded-md bg-red-600 hover:bg-red-500 text-white font-semibold py-2.5"><i data-lucide="zap" class="h-4 w-4"></i> Launch Race Condition Test</button>
+        <div class="flex flex-wrap gap-3 text-xs">
+          <span class="flex items-center gap-1.5"><span class="h-3 w-3 rounded-sm bg-emerald-500"></span> 201 Reserved</span>
+          <span class="flex items-center gap-1.5"><span class="h-3 w-3 rounded-sm bg-red-500"></span> 409 Conflict - Oversell Prevented</span>
+          <span class="flex items-center gap-1.5"><span class="h-3 w-3 rounded-sm bg-amber-400"></span> unexpected</span>
+          <span class="flex items-center gap-1.5"><span class="h-3 w-3 rounded-sm bg-slate-700"></span> in flight</span>
+        </div>
+        <div id="ar-tiles" class="grid grid-cols-[repeat(auto-fill,minmax(2.6rem,1fr))] gap-1.5 max-h-56 overflow-auto scroll-thin"></div>
+        <div id="ar-summary" class="hidden rounded-lg border border-slate-800 bg-slate-950 p-3 text-sm space-y-2"></div>
+        <p class="text-[11px] text-slate-600">Browsers allow about 6 simultaneous connections per host over HTTP/1.1, so the burst reaches the server in waves. <code>python -m pytest</code> and <code>stress_test.py</code> run true simultaneous bursts.</p>
+      </div>
+    </div>
+  </section>
+
+  <footer class="text-center text-xs text-slate-600 pb-6">STOCKSENSE &middot; every number on this page comes from the live API &middot; <a class="underline hover:text-slate-400" href="/docs">Swagger</a> &middot; <a class="underline hover:text-slate-400" href="/stock/reconcile" target="_blank" rel="noopener">ledger reconcile</a></footer>
+</main>
+
+<script>
+"use strict";
+/* ============================================================================================
+   STOCKSENSE Command Center. Vanilla JS, same-origin calls to the existing API only:
+   GET  /health  /products  /warehouses  /stock  /stock/{product_id}  /stock/reconcile
+        /movements  /orders  /alerts/low-stock
+   POST /orders (header Idempotency-Key)  /orders/{id}/confirm  /orders/{id}/cancel
+        /movements  /transfers
+   ============================================================================================ */
+const $ = (sel, el = document) => el.querySelector(sel);
+const $$ = (sel, el = document) => Array.from(el.querySelectorAll(sel));
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmt = (n) => Number(n).toLocaleString();
+const STATUS_TEXT = { 0: "Network error", 200: "OK", 201: "Created", 400: "Bad Request", 404: "Not Found", 409: "Conflict", 422: "Unprocessable", 500: "Server Error", 503: "Busy" };
+const MOVE_TYPES = ["INBOUND", "OUTBOUND", "ADJUSTMENT", "RESERVE", "RELEASE", "FULFIL", "TRANSFER_OUT", "TRANSFER_IN"];
+const MOVE_LABEL = { INBOUND: "IN", OUTBOUND: "OUT", ADJUSTMENT: "ADJUSTMENT", RESERVE: "RESERVE", RELEASE: "RELEASE", FULFIL: "FULFIL", TRANSFER_OUT: "TRANSFER OUT", TRANSFER_IN: "TRANSFER IN" };
+const MOVE_COLOR = { INBOUND: "#10b981", OUTBOUND: "#ef4444", ADJUSTMENT: "#a78bfa", RESERVE: "#f59e0b", RELEASE: "#38bdf8", FULFIL: "#22d3ee", TRANSFER_OUT: "#fb923c", TRANSFER_IN: "#2dd4bf" };
+const MOVE_CHIP = {
+  INBOUND: "bg-emerald-500/15 text-emerald-300", OUTBOUND: "bg-red-500/15 text-red-300", ADJUSTMENT: "bg-violet-500/15 text-violet-300",
+  RESERVE: "bg-amber-500/15 text-amber-300", RELEASE: "bg-sky-500/15 text-sky-300", FULFIL: "bg-cyan-500/15 text-cyan-300",
+  TRANSFER_OUT: "bg-orange-500/15 text-orange-300", TRANSFER_IN: "bg-teal-500/15 text-teal-300",
+};
+
+const state = { products: [], warehouses: [], stock: [], alerts: { count: 0, items: [] }, movements: [], orders: [], moveTotals: {} };
+let lastReserve = null;      // { json, key } of the most recent reservation, for "Replay Same Key"
+let mvType = "INBOUND";
+let loading = false, queued = false, arenaRunning = false;
+let stockChart = null, moveChart = null, chartsNoteShown = false;
+
+/* ----------------------------------------------------------------------------------- helpers */
+function refreshIcons() { if (window.lucide && typeof lucide.createIcons === "function") lucide.createIcons(); }
+function newKey() { return "ui-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8); }
+function timeOf(iso) { const d = new Date(iso); return isNaN(d) ? "" : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }); }
+const productById = (id) => state.products.find((p) => p.id === id);
+const warehouseById = (id) => state.warehouses.find((w) => w.id === id);
+const skuOf = (id) => (productById(id) ? productById(id).sku : "#" + id);
+const whOf = (id) => (warehouseById(id) ? warehouseById(id).code : "#" + id);
+
+async function api(method, path, { json, headers } = {}) {
+  const t0 = performance.now();
+  try {
+    const res = await fetch(path, {
+      method,
+      headers: Object.assign(json !== undefined ? { "Content-Type": "application/json" } : {}, headers || {}),
+      body: json !== undefined ? JSON.stringify(json) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch (_) { /* empty or non-JSON body */ }
+    return { status: res.status, ok: res.ok, data, headers: res.headers, ms: performance.now() - t0 };
+  } catch (err) {
+    return { status: 0, ok: false, data: { error: { code: "NETWORK_ERROR", message: String(err) } }, headers: new Headers(), ms: performance.now() - t0 };
+  }
+}
+function errText(r) {
+  const e = r.data && r.data.error;
+  if (!e) return STATUS_TEXT[r.status] || "Request failed";
+  let extra = "";
+  if (e.details && e.details.shortfalls) extra = " (" + e.details.shortfalls.map((s) => `${skuOf(s.product_id)}: wanted ${s.requested}, have ${s.available}`).join("; ") + ")";
+  else if (e.details && e.details.available_qty !== undefined) extra = ` (available ${e.details.available_qty})`;
+  return `${e.code}: ${e.message}${extra}`;
+}
+async function fetchAll(path) {
+  const items = [];
+  let total = Infinity;
+  while (items.length < total) {
+    const r = await api("GET", `${path}?limit=500&offset=${items.length}`);
+    if (!r.ok) throw new Error(`${path} -> ${r.status} ${errText(r)}`);
+    items.push(...r.data.items);
+    total = r.data.total;
+    if (r.data.items.length === 0) break;
+  }
+  return items;
+}
+
+/* ----------------------------------------------------------------------------------- toasts */
+function toast(kind, title, message) {
+  const styles = { success: "border-emerald-700 bg-emerald-950/95 text-emerald-200", error: "border-red-700 bg-red-950/95 text-red-200", warn: "border-amber-700 bg-amber-950/95 text-amber-200", info: "border-sky-700 bg-sky-950/95 text-sky-200" };
+  const el = document.createElement("div");
+  el.className = `toast-enter pointer-events-auto rounded-lg border px-3 py-2.5 shadow-xl text-sm ${styles[kind] || styles.info}`;
+  el.innerHTML = `<div class="font-semibold">${esc(title)}</div>${message ? `<div class="text-xs opacity-90 mt-0.5 break-words">${esc(message)}</div>` : ""}`;
+  el.addEventListener("click", () => el.remove());
+  $("#toasts").appendChild(el);
+  setTimeout(() => el.remove(), kind === "error" ? 8000 : 5000);
+}
+function toastResult(r, okTitle, okMsg) {
+  const code = `HTTP ${r.status} ${STATUS_TEXT[r.status] || ""}`.trim();
+  if (r.ok) toast("success", `${code} · ${okTitle}`, okMsg);
+  else toast(r.status === 0 || r.status >= 500 ? "error" : "warn", code, errText(r));
+}
+
+/* ----------------------------------------------------------------------------------- tabs */
+function setTab(group, name) {
+  $$(`[data-tabgroup="${group}"]`).forEach((b) => b.classList.toggle("tab-active", b.dataset.tab === name));
+  $$(`[data-panelgroup="${group}"]`).forEach((p) => {
+    const on = p.dataset.panel === name;
+    p.classList.toggle("hidden", !on);
+    if (p.classList.contains("flex-col")) p.classList.toggle("flex", on);
+  });
+}
+
+/* ----------------------------------------------------------------------------------- data load */
+async function loadAll({ silent = false } = {}) {
+  if (loading) { queued = true; return; }
+  loading = true;
+  $("#refresh").classList.add("is-loading");
+  try {
+    const [products, warehouses, stock, alerts, moves, orders, health, ...totals] = await Promise.all([
+      fetchAll("/products"), fetchAll("/warehouses"), fetchAll("/stock"),
+      api("GET", "/alerts/low-stock"), api("GET", "/movements?limit=60"), api("GET", "/orders?status=RESERVED&limit=100"),
+      api("GET", "/health"),
+      ...MOVE_TYPES.map((t) => api("GET", `/movements?type=${t}&limit=1`)),
+    ]);
+    for (const r of [alerts, moves, orders]) if (!r.ok) throw new Error(errText(r));
+    Object.assign(state, {
+      products, warehouses, stock,
+      alerts: alerts.data, movements: moves.data.items, orders: orders.data.items,
+    });
+    state.moveTotals = {};
+    MOVE_TYPES.forEach((t, i) => { state.moveTotals[t] = totals[i].ok ? totals[i].data.total : 0; });
+    setHealth(health.ok ? "ok" : "down", health.ok ? `API ok · ${health.data.journal_mode} · ${Math.round(health.ms)}ms` : "API unreachable");
+    renderAll();
+    if (!silent) $("#refresh").title = "Last refreshed " + new Date().toLocaleTimeString();
+  } catch (err) {
+    setHealth("down", "API unreachable");
+    toast("error", "Could not load data", String(err.message || err));
+  } finally {
+    loading = false;
+    $("#refresh").classList.remove("is-loading");
+    if (queued) { queued = false; loadAll({ silent: true }); }
+  }
+}
+function setHealth(kind, text) {
+  $("#health-dot").className = "h-2 w-2 rounded-full " + (kind === "ok" ? "bg-emerald-500" : "bg-red-500");
+  $("#health-text").textContent = text;
+}
+
+/* ----------------------------------------------------------------------------------- render */
+function renderAll() {
+  renderKpis(); renderCharts(); renderInventory(); renderAudit(); renderReservations(); populateSelects(); updateHints(); refreshIcons();
+}
+function renderKpis() {
+  const avail = state.stock.reduce((s, l) => s + l.available_qty, 0);
+  const resv = state.stock.reduce((s, l) => s + l.reserved_qty, 0);
+  $("#kpi-skus").textContent = fmt(state.products.length);
+  $("#kpi-skus-sub").textContent = `across ${state.warehouses.length} warehouses`;
+  $("#kpi-avail").textContent = fmt(avail);
+  $("#kpi-resv").textContent = fmt(resv);
+  $("#kpi-resv-sub").textContent = `${fmt(state.orders.length)} open reservation${state.orders.length === 1 ? "" : "s"}`;
+  const low = state.alerts.count || 0;
+  $("#kpi-low").textContent = fmt(low);
+  $("#kpi-low").className = "mt-2 text-3xl font-semibold tabular-nums " + (low > 0 ? "text-red-400" : "text-emerald-400");
+  $("#kpi-low-card").className = "rounded-xl border p-4 " + (low > 0 ? "border-red-600 bg-red-950/40 animate-pulse" : "border-slate-800 bg-slate-900/60");
+  $("#kpi-low-head").className = "flex items-center justify-between text-xs uppercase tracking-wide " + (low > 0 ? "text-red-400" : "text-slate-400");
+}
+function renderCharts() {
+  if (typeof Chart === "undefined") {
+    if (!chartsNoteShown) {
+      chartsNoteShown = true;
+      $$("canvas").forEach((c) => { c.style.display = "none"; c.parentElement.insertAdjacentHTML("beforeend", '<p class="text-sm text-slate-500 pt-16 text-center">Charts need the Chart.js CDN (are you offline?).</p>'); });
+    }
+    return;
+  }
+  Chart.defaults.color = "#94a3b8";
+  Chart.defaults.borderColor = "#1e293b";
+  Chart.defaults.font.family = "ui-sans-serif, system-ui, sans-serif";
+  const labels = state.warehouses.map((w) => w.code);
+  const sum = (key) => state.warehouses.map((w) => state.stock.filter((l) => l.warehouse_id === w.id).reduce((s, l) => s + l[key], 0));
+  const avail = sum("available_qty"), resv = sum("reserved_qty");
+  if (!stockChart) {
+    stockChart = new Chart($("#chart-stock"), {
+      type: "bar",
+      data: { labels, datasets: [
+        { label: "Available", data: avail, backgroundColor: "#10b981", borderRadius: 4 },
+        { label: "Reserved", data: resv, backgroundColor: "#f59e0b", borderRadius: 4 },
+      ] },
+      options: { responsive: true, maintainAspectRatio: false, scales: { x: { stacked: true, grid: { display: false } }, y: { stacked: true, beginAtZero: true } }, plugins: { legend: { position: "bottom" } } },
+    });
+  } else {
+    stockChart.data.labels = labels; stockChart.data.datasets[0].data = avail; stockChart.data.datasets[1].data = resv; stockChart.update("none");
+  }
+  const mvLabels = MOVE_TYPES.map((t) => MOVE_LABEL[t]);
+  const mvData = MOVE_TYPES.map((t) => state.moveTotals[t] || 0);
+  if (!moveChart) {
+    moveChart = new Chart($("#chart-moves"), {
+      type: "bar",
+      data: { labels: mvLabels, datasets: [{ label: "Ledger entries", data: mvData, backgroundColor: MOVE_TYPES.map((t) => MOVE_COLOR[t]), borderRadius: 4 }] },
+      options: { indexAxis: "y", responsive: true, maintainAspectRatio: false, scales: { x: { beginAtZero: true, ticks: { precision: 0 } }, y: { grid: { display: false } } }, plugins: { legend: { display: false } } },
+    });
+  } else {
+    moveChart.data.datasets[0].data = mvData; moveChart.update("none");
+  }
+}
+function renderInventory() {
+  const q = $("#inv-search").value.trim().toLowerCase();
+  const lowOnly = $("#inv-low-only").checked;
+  const maxTotal = Math.max(1, ...state.stock.map((l) => l.available_qty + l.reserved_qty), ...state.stock.map((l) => l.reorder_threshold));
+  const rows = state.stock.filter((l) => {
+    if (lowOnly && !l.low_stock) return false;
+    return !q || `${l.sku} ${l.product_name} ${l.warehouse_code}`.toLowerCase().includes(q);
+  });
+  $("#inv-body").innerHTML = rows.map((l) => {
+    const a = (l.available_qty / maxTotal) * 100, r = (l.reserved_qty / maxTotal) * 100, t = (l.reorder_threshold / maxTotal) * 100;
+    const badge = l.available_qty === 0
+      ? '<span class="rounded-full bg-red-500/15 text-red-300 px-2 py-0.5 text-xs font-medium">OUT</span>'
+      : l.low_stock ? '<span class="rounded-full bg-red-500/15 text-red-300 px-2 py-0.5 text-xs font-medium animate-pulse">LOW</span>'
+      : '<span class="rounded-full bg-emerald-500/15 text-emerald-300 px-2 py-0.5 text-xs font-medium">OK</span>';
+    return `<tr class="border-b border-slate-800/60 hover:bg-slate-900/80">
+      <td class="px-3 py-2"><div class="font-medium">${esc(l.sku)}</div><div class="text-xs text-slate-500">${esc(l.product_name)}</div></td>
+      <td class="px-3 py-2 text-slate-300">${esc(l.warehouse_code)}</td>
+      <td class="px-3 py-2 text-right tabular-nums text-emerald-300">${fmt(l.available_qty)}</td>
+      <td class="px-3 py-2 text-right tabular-nums text-amber-300">${fmt(l.reserved_qty)}</td>
+      <td class="px-3 py-2"><div class="relative h-2.5 w-36 rounded bg-slate-800 overflow-hidden flex" title="available ${l.available_qty}, reserved ${l.reserved_qty}, reorder at ${l.reorder_threshold}">
+        <div class="${l.low_stock ? "bg-red-500" : "bg-emerald-500"} h-full" style="width:${a}%"></div><div class="bg-amber-500 h-full" style="width:${r}%"></div>
+        <div class="absolute top-0 h-full w-0.5 bg-slate-100/80" style="left:${Math.min(t, 99.5)}%"></div></div></td>
+      <td class="px-3 py-2">${badge}</td></tr>`;
+  }).join("");
+  $("#inv-empty").classList.toggle("hidden", rows.length > 0);
+}
+function renderAudit() {
+  $("#audit-body").innerHTML = state.movements.map((m) => {
+    const d = (n) => `<span class="${n > 0 ? "text-emerald-300" : n < 0 ? "text-red-300" : "text-slate-600"}">${n > 0 ? "+" : ""}${fmt(n)}</span>`;
+    const ref = m.ref_type ? `<span class="text-slate-500">${esc(m.ref_type)} #${esc(m.ref_id)}</span> ` : "";
+    return `<tr class="border-b border-slate-800/60">
+      <td class="px-3 py-1.5 text-slate-500 tabular-nums">${m.id}</td>
+      <td class="px-3 py-1.5 text-slate-400 whitespace-nowrap">${esc(timeOf(m.created_at))}</td>
+      <td class="px-3 py-1.5"><span class="rounded px-2 py-0.5 text-xs font-medium ${MOVE_CHIP[m.type] || ""}">${esc(MOVE_LABEL[m.type] || m.type)}</span></td>
+      <td class="px-3 py-1.5 whitespace-nowrap">${esc(skuOf(m.product_id))} <span class="text-slate-500">@ ${esc(whOf(m.warehouse_id))}</span></td>
+      <td class="px-3 py-1.5 text-right tabular-nums">${d(m.available_delta)}</td>
+      <td class="px-3 py-1.5 text-right tabular-nums">${d(m.reserved_delta)}</td>
+      <td class="px-3 py-1.5 text-xs text-slate-400">${ref}${esc(m.reason || "")}</td></tr>`;
+  }).join("");
+}
+function renderReservations() {
+  $("#resv-count").textContent = state.orders.length;
+  if (!state.orders.length) {
+    $("#resv-list").innerHTML = '<div class="text-center text-slate-500 text-sm py-12">No open reservations. Place one from the <b class="text-slate-300">Reserve Order</b> tab.</div>';
+    return;
+  }
+  $("#resv-list").innerHTML = state.orders.map((o) => {
+    const lines = o.lines.map((ln) => `<div class="text-sm"><span class="font-medium">${esc(skuOf(ln.product_id))}</span> × ${fmt(ln.qty)}
+      <span class="text-xs text-slate-500">from ${ln.allocations.map((a) => `${esc(whOf(a.warehouse_id))} ${fmt(a.qty)}`).join(", ")}</span></div>`).join("");
+    return `<div class="rounded-lg border border-slate-800 bg-slate-950 p-3 flex gap-3 items-start">
+      <div class="flex-1 min-w-0">
+        <div class="flex items-center gap-2 text-sm"><span class="font-semibold">Order #${o.id}</span><span class="rounded-full bg-amber-500/15 text-amber-300 px-2 py-0.5 text-xs">RESERVED</span>
+          ${o.customer_ref ? `<span class="text-xs text-slate-500 truncate">${esc(o.customer_ref)}</span>` : ""}</div>
+        <div class="mt-1.5 space-y-0.5">${lines}</div>
+        <div class="text-xs text-slate-600 mt-1.5">${esc(timeOf(o.created_at))}${o.expires_at ? " · expires " + esc(timeOf(o.expires_at)) : ""}</div></div>
+      <div class="flex flex-col gap-1.5">
+        <button data-act="confirm" data-id="${o.id}" class="flex items-center justify-center gap-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium px-3 py-1.5"><i data-lucide="package-check" class="h-3.5 w-3.5"></i> Fulfill</button>
+        <button data-act="cancel" data-id="${o.id}" class="flex items-center justify-center gap-1.5 rounded-md border border-red-700 text-red-300 hover:bg-red-950 text-xs font-medium px-3 py-1.5"><i data-lucide="circle-x" class="h-3.5 w-3.5"></i> Cancel</button>
+      </div></div>`;
+  }).join("");
+}
+function fillSelect(sel, options, { keep = true, blank = null } = {}) {
+  const prev = keep ? sel.value : "";
+  sel.innerHTML = (blank ? `<option value="">${esc(blank)}</option>` : "") + options.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}</option>`).join("");
+  if (prev && Array.from(sel.options).some((o) => o.value === prev)) sel.value = prev;
+}
+function populateSelects() {
+  const prods = state.products.map((p) => ({ value: p.id, label: `${p.sku} · ${p.name}` }));
+  const whs = state.warehouses.map((w) => ({ value: w.id, label: `${w.code} · ${w.name}` }));
+  ["#rs-product", "#mv-product", "#tf-product", "#ar-product"].forEach((id) => fillSelect($(id), prods));
+  fillSelect($("#rs-wh"), whs, { blank: "Auto (best fit)" });
+  fillSelect($("#ar-wh"), whs, { blank: "Auto (best fit)" });
+  fillSelect($("#mv-wh"), whs);
+  const prevTo = $("#tf-to").value;
+  fillSelect($("#tf-from"), whs);
+  fillSelect($("#tf-to"), whs);
+  if (!prevTo && whs.length > 1) $("#tf-to").value = String(whs[1].value);
+}
+function levelOf(pid, wid) { return state.stock.find((l) => l.product_id === pid && l.warehouse_id === wid); }
+function updateHints() {
+  const mvPid = +$("#mv-product").value, mvWid = +$("#mv-wh").value;
+  const mv = levelOf(mvPid, mvWid);
+  $("#mv-hint").textContent = mv ? `Currently ${fmt(mv.available_qty)} available, ${fmt(mv.reserved_qty)} reserved at ${mv.warehouse_code}.` : "No stock level here yet. An incoming movement creates it.";
+  const tfPid = +$("#tf-product").value, tfFrom = +$("#tf-from").value;
+  const src = levelOf(tfPid, tfFrom);
+  $("#tf-hint").textContent = src ? `Source ${src.warehouse_code} has ${fmt(src.available_qty)} available to move (${fmt(src.reserved_qty)} reserved cannot move).` : "Source warehouse holds none of this product.";
+  const arPid = +$("#ar-product").value;
+  const levels = state.stock.filter((l) => l.product_id === arPid);
+  const cap = levels.reduce((s, l) => s + l.available_qty, 0);
+  $("#ar-capacity").innerHTML = `Available across all warehouses: <b class="text-slate-200">${fmt(cap)}</b> units (${levels.map((l) => `${esc(l.warehouse_code)} ${fmt(l.available_qty)}`).join(", ") || "none"}). The preferred warehouse is a hint: a short warehouse spills into the others.`;
+}
+
+/* ----------------------------------------------------------------------------------- actions */
+function showReserveResult(r, replayed, req) {
+  const box = $("#rs-result");
+  box.classList.remove("hidden");
+  const chip = r.status === 201 ? "bg-emerald-500/15 text-emerald-300" : r.status === 200 ? "bg-sky-500/15 text-sky-300" : r.status === 409 ? "bg-red-500/15 text-red-300" : "bg-amber-500/15 text-amber-300";
+  let body;
+  if (r.ok) {
+    const o = r.data;
+    body = `<div class="mt-2">Order <b>#${o.id}</b> · ${esc(o.status)}</div>` + o.lines.map((ln) => `<div class="text-xs text-slate-400">${esc(skuOf(ln.product_id))} × ${fmt(ln.qty)} from ${ln.allocations.map((a) => `${esc(whOf(a.warehouse_id))} ${fmt(a.qty)}`).join(", ")}</div>`).join("")
+      + (replayed ? '<div class="mt-2 text-xs text-sky-300">Idempotent replay: the same order was returned and <b>no stock was deducted again</b>.</div>' : "");
+  } else {
+    body = `<div class="mt-2 text-xs text-slate-300">${esc(errText(r))}</div>`;
+  }
+  box.innerHTML = `<div class="flex items-center gap-2"><span class="rounded px-2 py-0.5 text-xs font-semibold ${chip}">HTTP ${r.status}</span>${replayed ? '<span class="rounded px-2 py-0.5 text-xs bg-sky-500/15 text-sky-300">Idempotent-Replay: true</span>' : ""}<span class="text-xs text-slate-500">${Math.round(r.ms)} ms</span></div>
+    ${body}<div class="mt-2 text-[11px] font-mono text-slate-600 break-all">Idempotency-Key: ${esc(req.key)}</div>`;
+}
+async function doReserve(replay) {
+  let req;
+  if (replay) {
+    if (!lastReserve) return;
+    req = lastReserve;
+  } else {
+    const pid = parseInt($("#rs-product").value, 10), qty = parseInt($("#rs-qty").value, 10), wid = $("#rs-wh").value;
+    if (!pid || !(qty >= 1)) { toast("warn", "Check the form", "Pick a product and a quantity of at least 1."); return; }
+    const json = { customer_ref: "command-center", lines: [{ product_id: pid, qty }] };
+    if (wid) json.preferred_warehouse_id = parseInt(wid, 10);
+    req = { json, key: newKey() };
+  }
+  $("#rs-key").value = req.key;
+  const r = await api("POST", "/orders", { json: req.json, headers: { "Idempotency-Key": req.key } });
+  const replayed = r.headers.get("Idempotent-Replay") === "true";
+  if ([200, 201, 409].includes(r.status)) { lastReserve = req; $("#rs-replay").disabled = false; }
+  showReserveResult(r, replayed, req);
+  toastResult(r, replayed ? "Idempotent replay" : "Reserved", r.ok ? (replayed ? `Same order #${r.data.id} returned, nothing deducted again.` : `Order #${r.data.id} reserved.`) : "");
+  await loadAll({ silent: true });
+}
+async function doMovement() {
+  const product_id = parseInt($("#mv-product").value, 10), warehouse_id = parseInt($("#mv-wh").value, 10);
+  const quantity = parseInt($("#mv-qty").value, 10), reason = $("#mv-reason").value.trim();
+  if (!product_id || !warehouse_id || Number.isNaN(quantity)) { toast("warn", "Check the form", "Pick a product, a warehouse and a whole-number quantity."); return; }
+  if (mvType === "ADJUSTMENT" && (quantity === 0 || !reason)) { toast("warn", "Adjustment needs details", "Enter a non-zero quantity (negative removes stock) and a reason."); return; }
+  if (mvType !== "ADJUSTMENT" && quantity < 1) { toast("warn", "Check the quantity", "Incoming and outgoing quantities must be at least 1."); return; }
+  const json = { type: mvType, product_id, warehouse_id, quantity };
+  if (reason) json.reason = reason;
+  const r = await api("POST", "/movements", { json });
+  toastResult(r, `${MOVE_LABEL[mvType]} recorded`, r.ok ? `${skuOf(product_id)} @ ${whOf(warehouse_id)}: available is now ${fmt(r.data.available_after)}.` : "");
+  await loadAll({ silent: true });
+}
+async function doTransfer() {
+  const product_id = parseInt($("#tf-product").value, 10), from_warehouse_id = parseInt($("#tf-from").value, 10);
+  const to_warehouse_id = parseInt($("#tf-to").value, 10), qty = parseInt($("#tf-qty").value, 10), note = $("#tf-note").value.trim();
+  if (!product_id || !from_warehouse_id || !to_warehouse_id || !(qty >= 1)) { toast("warn", "Check the form", "Pick a product, two warehouses and a quantity of at least 1."); return; }
+  const json = { product_id, from_warehouse_id, to_warehouse_id, qty };
+  if (note) json.note = note;
+  const r = await api("POST", "/transfers", { json });
+  toastResult(r, "Transfer complete", r.ok ? `Moved ${fmt(qty)} × ${skuOf(product_id)} from ${whOf(from_warehouse_id)} to ${whOf(to_warehouse_id)} (transfer #${r.data.id}).` : "");
+  await loadAll({ silent: true });
+}
+async function orderAction(id, act) {
+  const r = await api("POST", `/orders/${id}/${act}`);
+  toastResult(r, act === "confirm" ? "Order fulfilled" : "Order cancelled", r.ok ? (act === "confirm" ? `Order #${id}: reserved stock left the warehouse.` : `Order #${id}: reserved stock returned to available.`) : "");
+  await loadAll({ silent: true });
+}
+
+/* ----------------------------------------------------------------------------------- stress arena */
+function tileEl(i) {
+  const d = document.createElement("div");
+  d.className = "tile h-10 rounded-md bg-slate-800 text-slate-500 text-[10px] flex flex-col items-center justify-center leading-tight select-none";
+  d.title = `request ${i + 1}: in flight`;
+  d.innerHTML = `<span>${i + 1}</span>`;
+  return d;
+}
+function paintTile(el, i, r) {
+  let cls, top, sub;
+  if (r.status === 201) { cls = "bg-emerald-500/25 text-emerald-200 ring-1 ring-emerald-500"; top = "201"; sub = "Reserved"; }
+  else if (r.status === 409) { cls = "bg-red-500/25 text-red-200 ring-1 ring-red-500"; top = "409"; sub = "Blocked"; }
+  else { cls = "bg-amber-400/25 text-amber-200 ring-1 ring-amber-400"; top = String(r.status || "ERR"); sub = "?"; }
+  el.className = `tile pop h-10 rounded-md text-[10px] flex flex-col items-center justify-center leading-tight select-none ${cls}`;
+  el.innerHTML = `<span class="font-bold text-xs">${esc(top)}</span><span>${esc(sub)}</span>`;
+  el.title = `request ${i + 1}: HTTP ${r.status}` + (r.status === 409 ? " Conflict - Oversell Prevented" : r.status === 201 ? " Reserved" : "") + ` (${Math.round(r.ms)} ms)`;
+}
+async function launchRace() {
+  if (arenaRunning) return;
+  const pid = parseInt($("#ar-product").value, 10), wid = $("#ar-wh").value;
+  const n = Math.max(2, Math.min(200, parseInt($("#ar-n").value, 10) || 25));
+  if (!pid) { toast("warn", "Pick a product", ""); return; }
+  $("#ar-n").value = n;
+  arenaRunning = true;
+  const btn = $("#ar-launch");
+  btn.disabled = true; btn.classList.add("opacity-60");
+  const summary = $("#ar-summary");
+  summary.classList.add("hidden");
+
+  const fresh = await api("GET", `/stock/${pid}`);
+  if (!fresh.ok) { toastResult(fresh, "", ""); arenaRunning = false; btn.disabled = false; btn.classList.remove("opacity-60"); return; }
+  const capacity = fresh.data.totals.available_qty;
+  const expected = Math.min(n, capacity);
+
+  const grid = $("#ar-tiles");
+  grid.innerHTML = "";
+  const tiles = Array.from({ length: n }, (_, i) => { const t = tileEl(i); grid.appendChild(t); return t; });
+
+  const runId = Math.random().toString(36).slice(2, 8);
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  let done = 0, reserved = 0, rejected = 0, other = 0;
+  const created = [];
+  const jobs = tiles.map((tile, i) => (async () => {
+    await gate;                                   // every request is parked here until the gate opens
+    const json = { customer_ref: `race-${runId}-${i}`, lines: [{ product_id: pid, qty: 1 }] };
+    if (wid) json.preferred_warehouse_id = parseInt(wid, 10);
+    const r = await api("POST", "/orders", { json, headers: { "Idempotency-Key": `race-${runId}-${i}` } });
+    if (r.status === 201) { reserved++; created.push(r.data.id); } else if (r.status === 409) rejected++; else other++;
+    done++;
+    paintTile(tile, i, r);
+    return r;
+  })());
+  const t0 = performance.now();
+  release();                                      // open the gate: all n requests start together
+  await Promise.all(jobs);
+  const wall = performance.now() - t0;
+
+  let restored = "";
+  if ($("#ar-cleanup").checked && created.length) {
+    const cancels = await Promise.all(created.map((id) => api("POST", `/orders/${id}/cancel`)));
+    const okc = cancels.filter((c) => c.ok).length;
+    restored = okc === created.length ? `All ${okc} test reservations cancelled, stock restored.` : `Only ${okc} of ${created.length} test reservations could be cancelled.`;
+  } else if (created.length) {
+    restored = `${created.length} test reservations were left in place (see Active Reservations).`;
+  }
+  const rec = await api("GET", "/stock/reconcile");
+  const consistent = rec.ok && rec.data.consistent;
+  const pass = reserved === expected && rejected === n - expected && other === 0;
+
+  summary.classList.remove("hidden");
+  summary.innerHTML = `
+    <div class="flex items-center gap-2 font-semibold ${pass ? "text-emerald-300" : "text-red-300"}"><i data-lucide="${pass ? "shield-check" : "shield-alert"}" class="h-5 w-5"></i>
+      ${pass ? "Oversell prevented: the engine reserved exactly what existed" : "Unexpected result: investigate"}</div>
+    <div class="grid grid-cols-4 gap-2 text-center">
+      <div class="rounded-md bg-slate-900 p-2"><div class="text-lg font-semibold text-emerald-300">${reserved}</div><div class="text-[11px] text-slate-500">201 Reserved</div></div>
+      <div class="rounded-md bg-slate-900 p-2"><div class="text-lg font-semibold text-red-300">${rejected}</div><div class="text-[11px] text-slate-500">409 Blocked</div></div>
+      <div class="rounded-md bg-slate-900 p-2"><div class="text-lg font-semibold ${other ? "text-amber-300" : "text-slate-300"}">${other}</div><div class="text-[11px] text-slate-500">unexpected</div></div>
+      <div class="rounded-md bg-slate-900 p-2"><div class="text-lg font-semibold text-slate-200">${Math.round(wall)}<span class="text-xs">ms</span></div><div class="text-[11px] text-slate-500">wall time</div></div>
+    </div>
+    <div class="text-xs text-slate-400">Fired <b>${n}</b> requests at <b>${fmt(capacity)}</b> available units, so exactly <b>${expected}</b> could succeed and <b>${n - expected}</b> had to be refused.</div>
+    <div class="text-xs ${consistent ? "text-emerald-300" : "text-red-300"}">Ledger reconcile: ${consistent ? "consistent, zero drift" : "DRIFT DETECTED"}</div>
+    ${restored ? `<div class="text-xs text-slate-500">${esc(restored)}</div>` : ""}`;
+  toast(pass ? "success" : "error", pass ? `Race test passed · ${reserved} × 201, ${rejected} × 409` : "Race test: unexpected result", pass ? "No oversell: reserved quantity equals available stock." : `Expected ${expected} reserved, got ${reserved}; ${other} unexpected.`);
+  refreshIcons();
+  arenaRunning = false;
+  btn.disabled = false; btn.classList.remove("opacity-60");
+  await loadAll({ silent: true });
+}
+
+/* ----------------------------------------------------------------------------------- wiring */
+function wire() {
+  $$("[data-tabgroup]").forEach((b) => b.addEventListener("click", () => setTab(b.dataset.tabgroup, b.dataset.tab)));
+  setTab("left", "inventory"); setTab("right", "reserve");
+  $("#refresh").addEventListener("click", () => loadAll());
+  $("#inv-search").addEventListener("input", renderInventory);
+  $("#inv-low-only").addEventListener("change", renderInventory);
+  $("#rs-submit").addEventListener("click", () => doReserve(false));
+  $("#rs-replay").addEventListener("click", () => doReserve(true));
+  $("#rs-newkey").addEventListener("click", () => { $("#rs-key").value = newKey(); });
+  $("#mv-submit").addEventListener("click", doMovement);
+  $("#tf-submit").addEventListener("click", doTransfer);
+  $("#ar-launch").addEventListener("click", launchRace);
+  ["#mv-product", "#mv-wh", "#tf-product", "#tf-from", "#ar-product"].forEach((id) => $(id).addEventListener("change", updateHints));
+  $("#resv-list").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-act]");
+    if (b) orderAction(parseInt(b.dataset.id, 10), b.dataset.act);
+  });
+  $$("#mv-types [data-mv]").forEach((b) => b.addEventListener("click", () => {
+    mvType = b.dataset.mv;
+    $$("#mv-types [data-mv]").forEach((x) => x.classList.toggle("seg-active", x === b));
+    const adj = mvType === "ADJUSTMENT";
+    $("#mv-qty-label").textContent = adj ? "Quantity (negative removes)" : "Quantity";
+    $("#mv-reason-req").textContent = adj ? "(required)" : "(optional)";
+    $("#mv-qty").min = adj ? "" : "1";
+  }));
+  setInterval(() => { if ($("#auto").checked && !arenaRunning && !document.hidden) loadAll({ silent: true }); }, 15000);
+  refreshIcons();
+  loadAll();
+}
+document.addEventListener("DOMContentLoaded", wire);
+</script>
+</body>
+</html>
