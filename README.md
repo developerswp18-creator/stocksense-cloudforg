@@ -27,6 +27,20 @@ Delete `stocksense.db*` to reset, or run `python -m app.seed --reset`. Dependenc
 pytest -q          # service, concurrency and (if FastAPI is installed) API tests
 ```
 
+## Stress test (live server)
+
+`stress_test.py` fires real concurrent HTTP requests at a running server and prints a report.
+
+```bash
+uvicorn main:app --port 8000                 # terminal 1  (add --workers 4 to stress cross-process locking)
+python stress_test.py                        # terminal 2  (needs: pip install httpx)
+python stress_test.py --rounds 10            # repeat with fresh data to rule out flakiness
+```
+
+- **Phase 1**: fresh product with stock 10, 50 simultaneous reservations (qty 1, unique idempotency keys). Expects exactly 10 x `201`, 40 x `409 INSUFFICIENT_STOCK`, `available_qty=0`, `reserved_qty=10`, zero lock errors.
+- **Phase 2**: 20 simultaneous two-way transfers on a 60/40 split. Expects total stock exactly 100, balances matching the successful transfers, matching history and ledger, zero drift.
+- Exit code `0` pass, `1` check failed, `2` server unreachable or setup problem.
+
 ## 60-second judge walkthrough
 
 ```bash
