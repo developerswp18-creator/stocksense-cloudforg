@@ -89,7 +89,12 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 - R9.2 Structured log line per mutation with request id, operation and outcome.
 
 ## Out of scope
-Authentication, UI, multi-currency or pricing, backorders, partial fulfilment of orders, reserved-stock expiry (listed as a stretch goal in `tasks.md`).
+Authentication, UI, multi-currency or pricing, backorders, partial fulfilment of orders.
+
+## Stretch features (implemented)
+- S1. Reservation expiry: optional `ttl_seconds` on `POST /orders`. `POST /orders/sweep` (and an optional background task, `SWEEP_INTERVAL_SECONDS`) releases expired reservations. An expired reservation cannot be confirmed.
+- S2. Optimistic locking: `stock_levels.version` increments on every change. `PUT .../threshold` honours `If-Match: <version>` and returns 409 `VERSION_CONFLICT` for stale writers.
+- S3. `POST /movements/bulk-inbound` accepts CSV (`sku,warehouse_code,quantity,reason`), all-or-nothing, reporting every bad line.
 
 ## Acceptance checklist for judges
 1. `uvicorn main:app` starts with seeded data and no manual steps.

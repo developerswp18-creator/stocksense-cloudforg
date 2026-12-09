@@ -17,6 +17,7 @@ Open **http://localhost:8000/docs**. Sample data (3 warehouses, 12 products, 36 
 |---|---|---|
 | `DB_PATH` | `stocksense.db` | SQLite file |
 | `SEED_ON_STARTUP` | `true` | Seed only if the DB has no products |
+| `SWEEP_INTERVAL_SECONDS` | off | If set, a background task releases expired reservations at this interval |
 
 Delete `stocksense.db*` to reset.
 
@@ -47,6 +48,14 @@ curl -X POST localhost:8000/transfers -H 'Content-Type: application/json' \
 curl localhost:8000/alerts/low-stock
 curl 'localhost:8000/movements?product_id=7'                # immutable audit trail
 curl localhost:8000/stock/reconcile                         # {"consistent": true, ...}
+
+# stretch features
+curl -X POST localhost:8000/orders -H 'Content-Type: application/json' \
+  -d '{"lines":[{"product_id":1,"qty":1}],"ttl_seconds":900}'  # reservation auto-expires; POST /orders/sweep releases it
+printf 'sku,warehouse_code,quantity,reason\nLAP-PRO-14,MUM,10,PO-9001\n' | \
+  curl -X POST localhost:8000/movements/bulk-inbound -H 'Content-Type: text/csv' --data-binary @-
+curl -X PUT localhost:8000/stock/1/1/threshold -H 'If-Match: 1' -H 'Content-Type: application/json' \
+  -d '{"reorder_threshold":12}'                              # 409 VERSION_CONFLICT if version moved on
 ```
 
 ## How overselling is prevented
@@ -106,4 +115,4 @@ erDiagram
 
 - SQLite has one writer, so write throughput is bounded. For this domain, transactions are a few milliseconds and correctness comes first.
 - A failed reservation replayed under the same idempotency key keeps returning 409 even after restocking. Use a new key to retry.
-- Reservations do not expire (listed as a stretch goal).
+- Reservation expiry is lazy: an expired reservation keeps its stock reserved until the sweeper runs (it cannot be confirmed in the meantime). `If-Match` is supported on the threshold update only; quantity changes are already serialised by the write lock.

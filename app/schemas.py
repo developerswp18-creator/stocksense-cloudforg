@@ -51,6 +51,10 @@ class OrderCreate(BaseModel):
     lines: List[OrderLineIn] = Field(..., min_length=1, max_length=100)
     customer_ref: Optional[str] = Field(None, max_length=100)
     preferred_warehouse_id: Optional[int] = Field(None, description="Try this warehouse first")
+    ttl_seconds: Optional[int] = Field(
+        None, ge=1, le=2_592_000,
+        description="Reservation lifetime. After this the reservation is released by the sweeper "
+                    "(POST /orders/sweep or the background task) and the order can no longer be confirmed.")
     idempotency_key: Optional[str] = Field(
         None, min_length=1, max_length=255,
         description="Alternative to the Idempotency-Key header. Same key + same body replays the first result.")
@@ -58,6 +62,7 @@ class OrderCreate(BaseModel):
         "customer_ref": "CUST-42",
         "preferred_warehouse_id": 1,
         "idempotency_key": "order-1001",
+        "ttl_seconds": 900,
         "lines": [{"product_id": 1, "qty": 2}, {"product_id": 7, "qty": 60}],
     })
 
@@ -106,6 +111,7 @@ class StockLevelOut(BaseModel):
     reorder_threshold: int
     low_stock: bool
     updated_at: str
+    version: int = Field(0, description="Increments on every change. Send as If-Match for optimistic updates.")
 
 
 class StockTotals(BaseModel):
@@ -156,6 +162,7 @@ class OrderOut(BaseModel):
     customer_ref: Optional[str] = None
     created_at: str
     updated_at: str
+    expires_at: Optional[str] = None
     lines: List[OrderLineOut]
     model_config = _ex({
         "id": 17, "status": "RESERVED", "customer_ref": "CUST-42",
@@ -164,6 +171,16 @@ class OrderOut(BaseModel):
                   {"product_id": 7, "qty": 60,
                    "allocations": [{"warehouse_id": 1, "qty": 40}, {"warehouse_id": 2, "qty": 20}]}],
     })
+
+
+class SweepOut(BaseModel):
+    count: int
+    released_order_ids: List[int]
+
+
+class BulkInboundOut(BaseModel):
+    rows_applied: int
+    units_added: int
 
 
 class TransferOut(BaseModel):

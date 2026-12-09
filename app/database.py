@@ -12,7 +12,7 @@ import random
 import sqlite3
 import time
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from . import models
 
@@ -28,8 +28,9 @@ def get_db_path() -> str:
     return os.environ.get("DB_PATH", "stocksense.db")
 
 
-def utcnow() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+def utcnow(offset_seconds: int = 0) -> str:
+    """UTC timestamp as fixed-width ISO-8601, so string comparison orders correctly."""
+    return (datetime.now(timezone.utc) + timedelta(seconds=offset_seconds)).isoformat(timespec="milliseconds")
 
 
 def connect(path: str | None = None) -> sqlite3.Connection:
@@ -101,6 +102,11 @@ def init_db() -> None:
     conn = connect()
     try:
         conn.executescript(models.SCHEMA)
+        for table, column, ddl in models.MIGRATIONS:
+            cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
+            if column not in cols:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}")
+        conn.executescript(models.POST_MIGRATION_SCHEMA)
     finally:
         conn.close()
 

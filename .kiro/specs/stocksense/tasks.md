@@ -2,7 +2,7 @@
 
 Time budget: 3 hours. Each milestone ends with something runnable and a check you can execute. Do not start the next milestone until the check passes. Requirement IDs refer to `requirements.md`.
 
-> **Status:** all milestones implemented. M0-M9 and the service-level parts of M5-M8 were executed and pass (37 tests, repeated 10x). The FastAPI layer (`routes.py`, `schemas.py`, `main.py`, M10 and `tests/test_api.py`) was written but **not executed in the build sandbox**, which had no network to install FastAPI. Run `pip install -r requirements.txt && pytest -q` to exercise it.
+> **Status:** all milestones implemented. M0-M9 and the service-level parts of M5-M8 were executed and pass (51 tests, repeated runs). The FastAPI layer (`routes.py`, `schemas.py`, `main.py`, M10 and `tests/test_api.py`) was written but **not executed in the build sandbox**, which had no network to install FastAPI. Run `pip install -r requirements.txt && pytest -q` to exercise it.
 
 ## M0. Scaffold (10 min)
 - [x] Create layout, `requirements.txt` (fastapi, uvicorn, pydantic, pytest, httpx).
@@ -80,9 +80,9 @@ Time budget: 3 hours. Each milestone ends with something runnable and a check yo
 - [x] Re-read the requirements, tick each R-number, and note any gaps in the README.
 
 ## Stretch (only if time remains)
-- [ ] Reservation expiry (TTL) with a release sweeper.
-- [ ] Optimistic `version` column on `stock_levels` with an `If-Match` style check.
-- [ ] CSV bulk inbound endpoint.
+- [x] Reservation expiry (TTL) with a release sweeper. (`ttl_seconds` on `POST /orders`, `POST /orders/sweep`, optional background task via `SWEEP_INTERVAL_SECONDS`; expired reservations cannot be confirmed.)
+- [x] Optimistic `version` column on `stock_levels` with an `If-Match` style check. (Applies to `PUT /stock/{p}/{w}/threshold`; 409 `VERSION_CONFLICT`.)
+- [x] CSV bulk inbound endpoint. (`POST /movements/bulk-inbound`, `text/csv` body, all-or-nothing with per-line errors.)
 
 ## Time plan
 | Block | Milestones | Minutes |

@@ -1,4 +1,5 @@
 """Application entry point: `uvicorn app.main:app` (or `uvicorn main:app` from the repo root)."""
+import asyncio
 import logging
 import os
 import sqlite3
@@ -22,13 +23,32 @@ Multi-warehouse inventory engine.
 """
 
 
+async def _sweeper(interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        try:
+            result = await asyncio.to_thread(services.release_expired_orders)
+            if result["count"]:
+                log.info("Released %s expired reservations: %s", result["count"], result["released_order_ids"])
+        except Exception:  # keep the loop alive
+            log.exception("expiry sweep failed")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     database.init_db()
     if os.environ.get("SEED_ON_STARTUP", "true").lower() not in ("0", "false", "no"):
         if database.seed_db():
             log.info("Seeded sample products, warehouses and stock")
-    yield
+    task = None
+    interval = float(os.environ.get("SWEEP_INTERVAL_SECONDS", "0") or 0)
+    if interval > 0:
+        task = asyncio.create_task(_sweeper(interval))
+    try:
+        yield
+    finally:
+        if task:
+            task.cancel()
 
 
 def _error(status: int, code: str, message: str, details=None, headers=None) -> JSONResponse:

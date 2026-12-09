@@ -3,7 +3,9 @@
 Every quantity change goes through ``_apply_delta``, which performs a guarded
 UPDATE and writes the ledger row in the same transaction.
 """
+import csv
 import hashlib
+import io
 import json
 import sqlite3
 from typing import Any, Iterable, Optional
@@ -13,6 +15,8 @@ from .database import read_conn, utcnow, write_tx
 MAX_QTY = 1_000_000
 MAX_LINES = 100
 MAX_PAGE = 500
+MAX_TTL = 30 * 24 * 3600
+MAX_CSV_ROWS = 5000
 
 
 # ------------------------------------------------------------------ errors
@@ -48,6 +52,10 @@ class InvalidState(DomainError):
 
 class ValidationFailure(DomainError):
     status_code, code = 422, "VALIDATION_ERROR"
+
+
+class VersionConflict(DomainError):
+    status_code, code = 409, "VERSION_CONFLICT"
 
 
 class IdempotencyMismatch(DomainError):
@@ -88,17 +96,31 @@ def _require_warehouse(conn, warehouse_id: int) -> dict:
 
 
 # ----------------------------------------------------- ledger core (private)
-def _set_threshold(conn, product_id: int, warehouse_id: int, threshold: int) -> None:
+def _set_threshold(
+    conn, product_id: int, warehouse_id: int, threshold: int, expected_version: Optional[int] = None
+) -> None:
+    """Set the reorder threshold. With ``expected_version`` the UPDATE only applies if the
+    row is still at that version (optimistic concurrency), else VersionConflict."""
     now = utcnow()
     conn.execute(
         "INSERT OR IGNORE INTO stock_levels(product_id, warehouse_id, available_qty, reserved_qty,"
         " reorder_threshold, updated_at) VALUES (?,?,0,0,0,?)",
         (product_id, warehouse_id, now),
     )
-    conn.execute(
-        "UPDATE stock_levels SET reorder_threshold=?, updated_at=? WHERE product_id=? AND warehouse_id=?",
-        (threshold, now, product_id, warehouse_id),
+    cur = conn.execute(
+        "UPDATE stock_levels SET reorder_threshold=?, updated_at=?, version=version+1"
+        " WHERE product_id=? AND warehouse_id=? AND (? IS NULL OR version=?)",
+        (threshold, now, product_id, warehouse_id, expected_version, expected_version),
     )
+    if cur.rowcount == 0:
+        current = conn.execute(
+            "SELECT version FROM stock_levels WHERE product_id=? AND warehouse_id=?",
+            (product_id, warehouse_id),
+        ).fetchone()["version"]
+        raise VersionConflict(
+            "Stock level was modified since you read it",
+            {"expected_version": expected_version, "current_version": current},
+        )
 
 
 def _apply_delta(
@@ -126,7 +148,7 @@ def _apply_delta(
         )
     cur = conn.execute(
         "UPDATE stock_levels SET available_qty = available_qty + :a, reserved_qty = reserved_qty + :r,"
-        " updated_at = :now WHERE product_id = :p AND warehouse_id = :w"
+        " updated_at = :now, version = version + 1 WHERE product_id = :p AND warehouse_id = :w"
         " AND available_qty + :a >= 0 AND reserved_qty + :r >= 0",
         {"a": a_delta, "r": r_delta, "now": now, "p": product_id, "w": warehouse_id},
     )
@@ -221,7 +243,7 @@ def get_warehouse(warehouse_id: int) -> dict:
 _STOCK_SELECT = (
     "SELECT s.product_id, p.sku, p.name AS product_name, s.warehouse_id, w.code AS warehouse_code,"
     " s.available_qty, s.reserved_qty, s.reorder_threshold,"
-    " (s.available_qty <= s.reorder_threshold) AS low_stock, s.updated_at"
+    " (s.available_qty <= s.reorder_threshold) AS low_stock, s.updated_at, s.version"
     " FROM stock_levels s JOIN products p ON p.id = s.product_id"
     " JOIN warehouses w ON w.id = s.warehouse_id"
 )
@@ -285,13 +307,19 @@ def get_product_stock(product_id: int) -> dict:
     }
 
 
-def set_threshold(product_id: int, warehouse_id: int, threshold: int) -> dict:
+def set_threshold(
+    product_id: int, warehouse_id: int, threshold: int, expected_version: Optional[int] = None
+) -> dict:
     if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0 or threshold > MAX_QTY:
         raise ValidationFailure(f"threshold must be an integer between 0 and {MAX_QTY}")
     with write_tx() as conn:
         _require_product(conn, product_id)
         _require_warehouse(conn, warehouse_id)
-        _set_threshold(conn, product_id, warehouse_id, threshold)
+        if expected_version is not None and (
+            isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+        ):
+            raise ValidationFailure("expected version must be a non-negative integer")
+        _set_threshold(conn, product_id, warehouse_id, threshold, expected_version)
         r = conn.execute(
             _STOCK_SELECT + " WHERE s.product_id=? AND s.warehouse_id=?", (product_id, warehouse_id)
         ).fetchone()
@@ -323,6 +351,65 @@ def record_movement(
         _require_warehouse(conn, warehouse_id)
         mid = _apply_delta(conn, product_id, warehouse_id, mtype, delta, 0, reason, None, None)
         return _movement(conn, mid)
+
+
+def bulk_inbound(csv_text: str) -> dict:
+    """Receive stock for many (sku, warehouse_code) pairs from CSV, all-or-nothing.
+
+    Columns: sku, warehouse_code, quantity, [reason]. Every row is validated first and all
+    problems are reported together with their line numbers; nothing is written unless every
+    row is valid.
+    """
+    try:
+        reader = csv.DictReader(io.StringIO(csv_text))
+        reader.fieldnames = [(h or "").strip().lower() for h in (reader.fieldnames or [])]
+        missing = {"sku", "warehouse_code", "quantity"} - set(reader.fieldnames)
+        if missing:
+            raise ValidationFailure("CSV header must contain sku, warehouse_code, quantity",
+                                    {"missing_columns": sorted(missing)})
+        rows = []
+        for line_no, row in enumerate(reader, start=2):
+            rows.append((line_no, row))
+            if len(rows) > MAX_CSV_ROWS:
+                raise ValidationFailure(f"CSV may contain at most {MAX_CSV_ROWS} rows")
+    except csv.Error as exc:
+        raise ValidationFailure(f"Malformed CSV: {exc}")
+    if not rows:
+        raise ValidationFailure("CSV contains no data rows")
+
+    with write_tx() as conn:
+        products = {r["sku"]: r["id"] for r in conn.execute("SELECT id, sku FROM products")}
+        warehouses = {r["code"]: r["id"] for r in conn.execute("SELECT id, code FROM warehouses")}
+        errors, plan = [], []
+        for line_no, row in rows:
+            sku = (row.get("sku") or "").strip()
+            code = (row.get("warehouse_code") or "").strip()
+            raw_qty = (row.get("quantity") or "").strip()
+            problems = []
+            if sku not in products:
+                problems.append(f"unknown sku '{sku}'")
+            if code not in warehouses:
+                problems.append(f"unknown warehouse_code '{code}'")
+            try:
+                qty = int(raw_qty)
+                if not 1 <= qty <= MAX_QTY:
+                    problems.append(f"quantity must be between 1 and {MAX_QTY}")
+            except ValueError:
+                qty = 0
+                problems.append(f"quantity '{raw_qty}' is not an integer")
+            if problems:
+                errors.append({"line": line_no, "errors": problems})
+            else:
+                plan.append((products[sku], warehouses[code], qty, (row.get("reason") or "").strip()))
+        if errors:
+            raise ValidationFailure(
+                "CSV rejected, no rows were applied",
+                {"error_count": len(errors), "errors": errors[:50]},
+            )
+        # sorted so the order of writes is deterministic regardless of file order
+        for pid, wid, qty, reason in sorted(plan, key=lambda t: (t[0], t[1])):
+            _apply_delta(conn, pid, wid, "INBOUND", qty, 0, reason or "Bulk CSV inbound", None, None)
+        return {"rows_applied": len(plan), "units_added": sum(t[2] for t in plan)}
 
 
 def _movement(conn, movement_id: int) -> dict:
@@ -411,9 +498,9 @@ def _normalize_lines(lines: Any) -> list[tuple[int, int]]:
     return sorted(merged.items())
 
 
-def _request_hash(merged, customer_ref, preferred) -> str:
+def _request_hash(merged, customer_ref, preferred, ttl_seconds=None) -> str:
     canon = json.dumps(
-        {"lines": merged, "customer_ref": customer_ref, "preferred": preferred},
+        {"lines": merged, "customer_ref": customer_ref, "preferred": preferred, "ttl": ttl_seconds},
         sort_keys=True, separators=(",", ":"),
     )
     return hashlib.sha256(canon.encode()).hexdigest()
@@ -439,7 +526,7 @@ def get_order_in(conn, order_id: int) -> dict:
     return out
 
 
-def _reserve(conn, merged, customer_ref, preferred) -> dict:
+def _reserve(conn, merged, customer_ref, preferred, ttl_seconds=None) -> dict:
     if preferred is not None:
         _require_warehouse(conn, preferred)
     allocations: dict[int, list[tuple[int, int]]] = {}
@@ -463,8 +550,9 @@ def _reserve(conn, merged, customer_ref, preferred) -> dict:
 
     now = utcnow()
     oid = conn.execute(
-        "INSERT INTO orders(status, customer_ref, created_at, updated_at) VALUES ('RESERVED',?,?,?)",
-        (customer_ref, now, now),
+        "INSERT INTO orders(status, customer_ref, created_at, updated_at, expires_at)"
+        " VALUES ('RESERVED',?,?,?,?)",
+        (customer_ref, now, now, utcnow(ttl_seconds) if ttl_seconds else None),
     ).lastrowid
     for pid, qty in merged:
         lid = conn.execute(
@@ -483,6 +571,7 @@ def reserve_order(
     customer_ref: Optional[str] = None,
     preferred_warehouse_id: Optional[int] = None,
     idempotency_key: Optional[str] = None,
+    ttl_seconds: Optional[int] = None,
 ) -> tuple[dict, bool]:
     """Reserve stock for an order. Returns (order, replayed).
 
@@ -499,7 +588,11 @@ def reserve_order(
         isinstance(preferred_warehouse_id, bool) or not isinstance(preferred_warehouse_id, int)
     ):
         raise ValidationFailure("preferred_warehouse_id must be an integer")
-    rhash = _request_hash(merged, customer_ref, preferred_warehouse_id)
+    if ttl_seconds is not None and (
+        isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int) or not 1 <= ttl_seconds <= MAX_TTL
+    ):
+        raise ValidationFailure(f"ttl_seconds must be an integer between 1 and {MAX_TTL}")
+    rhash = _request_hash(merged, customer_ref, preferred_warehouse_id, ttl_seconds)
 
     pending: Optional[InsufficientStock] = None
     with write_tx() as conn:
@@ -520,7 +613,7 @@ def reserve_order(
 
         conn.execute("SAVEPOINT reserve")
         try:
-            order = _reserve(conn, merged, customer_ref, preferred_warehouse_id)
+            order = _reserve(conn, merged, customer_ref, preferred_warehouse_id, ttl_seconds)
         except InsufficientStock as exc:
             conn.execute("ROLLBACK TO reserve")
             conn.execute("RELEASE reserve")
@@ -563,15 +656,22 @@ def list_orders(status: Optional[str] = None, limit: int = 100, offset: int = 0)
         return {"items": [get_order_in(conn, i) for i in ids], "total": total, "limit": limit, "offset": offset}
 
 
-def _transition(order_id: int, target: str) -> dict:
+def _transition(order_id: int, target: str, expired: bool = False) -> dict:
     """RESERVED -> CONFIRMED (fulfil) or CANCELLED (release); repeats are no-ops.
 
     The status flip is a conditional UPDATE, so of any concurrent confirm/cancel
     pair exactly one claims the order.
     """
     with write_tx() as conn:
-        if conn.execute("SELECT 1 FROM orders WHERE id=?", (order_id,)).fetchone() is None:
+        head = conn.execute("SELECT status, expires_at FROM orders WHERE id=?", (order_id,)).fetchone()
+        if head is None:
             raise NotFound(f"Order {order_id} not found", {"order_id": order_id})
+        if (target == "CONFIRMED" and head["status"] == "RESERVED" and head["expires_at"]
+                and head["expires_at"] <= utcnow()):
+            raise InvalidState(
+                f"Reservation for order {order_id} has expired and will be released",
+                {"order_id": order_id, "expires_at": head["expires_at"]},
+            )
         cur = conn.execute(
             "UPDATE orders SET status=?, updated_at=? WHERE id=? AND status='RESERVED'",
             (target, utcnow(), order_id),
@@ -592,11 +692,32 @@ def _transition(order_id: int, target: str) -> dict:
         for r in rows:
             if target == "CANCELLED":
                 _apply_delta(conn, r["product_id"], r["warehouse_id"], "RELEASE", r["qty"], -r["qty"],
-                             f"Released: order {order_id} cancelled", "ORDER", order_id)
+                             (f"Released: order {order_id} expired" if expired else f"Released: order {order_id} cancelled"), "ORDER", order_id)
             else:
                 _apply_delta(conn, r["product_id"], r["warehouse_id"], "FULFIL", 0, -r["qty"],
                              f"Fulfilled: order {order_id} confirmed", "ORDER", order_id)
         return get_order_in(conn, order_id)
+
+
+def release_expired_orders(now: Optional[str] = None) -> dict:
+    """Cancel every RESERVED order whose TTL has passed, returning its stock to available.
+
+    Each order is released in its own transaction, so a concurrent confirm/cancel on one
+    order cannot block or poison the rest of the sweep; losing that race is skipped.
+    """
+    now = now or utcnow()
+    with read_conn() as conn:
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM orders WHERE status='RESERVED' AND expires_at IS NOT NULL AND expires_at <= ?"
+            " ORDER BY id", (now,))]
+    released = []
+    for oid in ids:
+        try:
+            _transition(oid, "CANCELLED", expired=True)
+            released.append(oid)
+        except InvalidState:
+            pass
+    return {"count": len(released), "released_order_ids": released}
 
 
 def cancel_order(order_id: int) -> dict:

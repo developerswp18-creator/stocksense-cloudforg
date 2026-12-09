@@ -47,6 +47,7 @@ CREATE TABLE IF NOT EXISTS stock_levels (
     reserved_qty      INTEGER NOT NULL DEFAULT 0 CHECK (reserved_qty >= 0),
     reorder_threshold INTEGER NOT NULL DEFAULT 0 CHECK (reorder_threshold >= 0),
     updated_at        TEXT NOT NULL,
+    version           INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (product_id, warehouse_id)
 );
 CREATE INDEX IF NOT EXISTS idx_stock_alert ON stock_levels(available_qty, reorder_threshold);
@@ -81,7 +82,8 @@ CREATE TABLE IF NOT EXISTS orders (
     status       TEXT NOT NULL CHECK (status IN ({ORDER_STATUSES})),
     customer_ref TEXT,
     created_at   TEXT NOT NULL,
-    updated_at   TEXT NOT NULL
+    updated_at   TEXT NOT NULL,
+    expires_at   TEXT
 );
 
 CREATE TABLE IF NOT EXISTS order_lines (
@@ -118,6 +120,16 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
     order_id      INTEGER REFERENCES orders(id),
     created_at    TEXT NOT NULL
 );
+"""
+
+# Columns added after v1. init_db() adds them to databases created earlier.
+MIGRATIONS = [
+    ("stock_levels", "version", "INTEGER NOT NULL DEFAULT 0"),
+    ("orders", "expires_at", "TEXT"),
+]
+
+POST_MIGRATION_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_orders_expiry ON orders(status, expires_at);
 """
 
 # ---------------------------------------------------------------- seed data

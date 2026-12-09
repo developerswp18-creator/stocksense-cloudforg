@@ -2,7 +2,8 @@
 All business rules live in services.py."""
 from typing import Annotated, Optional
 
-from fastapi import APIRouter, Body, Header, Query, Response
+from fastapi import APIRouter, Body, Header, Query, Request, Response
+from starlette.concurrency import run_in_threadpool
 
 from . import schemas, services
 from .services import ValidationFailure
@@ -94,9 +95,23 @@ def get_product_stock(product_id: int):
 
 
 @stock.put("/{product_id}/{warehouse_id}/threshold", response_model=schemas.StockLevelOut,
-           summary="Set the reorder (low-stock) threshold", responses={**E404, **E422})
-def set_threshold(product_id: int, warehouse_id: int, body: schemas.ThresholdUpdate):
-    return services.set_threshold(product_id, warehouse_id, body.reorder_threshold)
+           summary="Set the reorder (low-stock) threshold",
+           description="Optional optimistic locking: send `If-Match: <version>` (the `version` from "
+                       "`GET /stock`). If the stock level changed since, the call fails with 409 "
+                       "`VERSION_CONFLICT` and reports `current_version`.",
+           responses={**E404, **E422,
+                      409: _err(409, "Stock level changed since you read it", "VERSION_CONFLICT",
+                                {"expected_version": 3, "current_version": 5})})
+def set_threshold(product_id: int, warehouse_id: int, body: schemas.ThresholdUpdate,
+                  if_match: Optional[str] = Header(None, alias="If-Match",
+                                                   description="Expected `version` of the stock level")):
+    expected = None
+    if if_match is not None:
+        raw = if_match.strip().strip('"')
+        if not raw.isdigit():
+            raise ValidationFailure("If-Match must be the integer version, e.g. 3")
+        expected = int(raw)
+    return services.set_threshold(product_id, warehouse_id, body.reorder_threshold, expected)
 
 
 # ----------------------------------------------------------------- movements
@@ -111,6 +126,28 @@ movements = APIRouter(prefix="/movements", tags=["Movements"])
                 responses={**E404, **E_STOCK, **E422, **E503})
 def create_movement(body: schemas.MovementCreate):
     return services.record_movement(body.type, body.product_id, body.warehouse_id, body.quantity, body.reason)
+
+
+_CSV_EXAMPLE = ("sku,warehouse_code,quantity,reason\n"
+                "LAP-PRO-14,MUM,10,PO-9001\n"
+                "CAB-USBC-1M,DEL,200,PO-9002\n")
+
+
+@movements.post("/bulk-inbound", response_model=schemas.BulkInboundOut, status_code=201,
+                summary="Bulk inbound stock from CSV",
+                description="Send the CSV as the raw request body (`Content-Type: text/csv`). Columns: "
+                            "`sku, warehouse_code, quantity, reason` (reason optional). All-or-nothing: if any "
+                            "row is invalid the 422 lists every bad line and nothing is applied. Max 5000 rows.",
+                openapi_extra={"requestBody": {"required": True, "content": {
+                    "text/csv": {"schema": {"type": "string"}, "example": _CSV_EXAMPLE}}}},
+                responses={**E422, **E503})
+async def bulk_inbound(request: Request):
+    raw = await request.body()
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValidationFailure("CSV body must be UTF-8")
+    return await run_in_threadpool(services.bulk_inbound, text)
 
 
 @movements.get("", response_model=schemas.MovementPage, summary="Immutable movement audit history",
@@ -165,11 +202,19 @@ def create_order(
     if idempotency_key_header and body.idempotency_key and idempotency_key_header != body.idempotency_key:
         raise ValidationFailure("Idempotency-Key header and idempotency_key body field differ")
     order, replayed = services.reserve_order(
-        [ln.model_dump() for ln in body.lines], body.customer_ref, body.preferred_warehouse_id, key)
+        [ln.model_dump() for ln in body.lines], body.customer_ref, body.preferred_warehouse_id, key,
+        body.ttl_seconds)
     if replayed:
         response.status_code = 200
         response.headers["Idempotent-Replay"] = "true"
     return order
+
+
+@orders.post("/sweep", response_model=schemas.SweepOut, summary="Release expired reservations",
+             description="Cancels every RESERVED order whose `expires_at` has passed and returns its stock "
+                         "to available. Also runs automatically when `SWEEP_INTERVAL_SECONDS` is set.")
+def sweep_expired():
+    return services.release_expired_orders()
 
 
 @orders.get("", response_model=schemas.OrderPage, summary="List orders", responses=E422)

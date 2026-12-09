@@ -91,3 +91,28 @@ def test_threshold_and_alert_flag(client):
     assert r.status_code == 200 and r.json()["low_stock"] is True
     ids = [a["product_id"] for a in client.get("/alerts/low-stock", params={"warehouse_id": 1}).json()["items"]]
     assert 1 in ids
+
+
+def test_bulk_inbound_csv(client):
+    csv_ok = "sku,warehouse_code,quantity,reason\nLAP-PRO-14,MUM,10,PO-1\nCAB-USBC-1M,DEL,5,PO-2\n"
+    before = client.get("/stock/1").json()["totals"]["available_qty"]
+    r = client.post("/movements/bulk-inbound", content=csv_ok, headers={"Content-Type": "text/csv"})
+    assert r.status_code == 201 and r.json() == {"rows_applied": 2, "units_added": 15}
+    assert client.get("/stock/1").json()["totals"]["available_qty"] == before + 10
+    bad = client.post("/movements/bulk-inbound", content="sku,warehouse_code,quantity\nNOPE,MUM,1\n",
+                      headers={"Content-Type": "text/csv"})
+    assert bad.status_code == 422 and bad.json()["error"]["details"]["errors"][0]["line"] == 2
+
+
+def test_ttl_sweep_and_if_match(client):
+    r = client.post("/orders", json={"lines": [{"product_id": 1, "qty": 1}], "ttl_seconds": 60})
+    assert r.status_code == 201 and r.json()["expires_at"]
+    assert client.post("/orders/sweep").json() == {"count": 0, "released_order_ids": []}
+
+    lvl = client.get("/stock", params={"product_id": 1, "warehouse_id": 1}).json()["items"][0]
+    ok = client.put("/stock/1/1/threshold", json={"reorder_threshold": 12}, headers={"If-Match": str(lvl["version"])})
+    assert ok.status_code == 200 and ok.json()["version"] == lvl["version"] + 1
+    stale = client.put("/stock/1/1/threshold", json={"reorder_threshold": 13}, headers={"If-Match": str(lvl["version"])})
+    assert stale.status_code == 409 and stale.json()["error"]["code"] == "VERSION_CONFLICT"
+    assert client.put("/stock/1/1/threshold", json={"reorder_threshold": 13},
+                      headers={"If-Match": "abc"}).status_code == 422
