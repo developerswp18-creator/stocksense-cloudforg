@@ -19,7 +19,7 @@ Open **http://localhost:8000/docs**. Sample data (3 warehouses, 12 products, 36 
 | `SEED_ON_STARTUP` | `true` | Seed only if the DB has no products |
 | `SWEEP_INTERVAL_SECONDS` | off | If set, a background task releases expired reservations at this interval |
 
-Delete `stocksense.db*` to reset.
+Delete `stocksense.db*` to reset, or run `python -m app.seed --reset`. Dependencies are pinned in `requirements.txt` (Python 3.11+).
 
 ## Tests
 
@@ -77,7 +77,9 @@ flowchart LR
   S --> D[database.py<br/>PRAGMAs, write_tx, seed]
   S --> M[models.py<br/>DDL, triggers]
   D --> DB[(SQLite WAL)]
+  Seed[seed.py<br/>sample data via ledger] --> S
   Main[main.py<br/>lifespan: init + seed, error handlers] --> R
+  Main --> Seed
 ```
 
 ## ER diagram

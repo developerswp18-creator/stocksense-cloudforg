@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from app import database, services
+from app import database, seed, services
 from app.services import DomainError
 from conftest import stock
 
@@ -87,7 +87,7 @@ def test_happy_low_stock_alert_and_reconcile(world):
 
 
 def test_happy_seeded_database(db):
-    assert database.seed_db() is True
+    assert seed.seed_db() is True
     assert services.list_products()["total"] == 12 and services.list_warehouses()["total"] == 3
     assert services.reconcile()["consistent"] is True
 

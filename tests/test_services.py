@@ -2,7 +2,7 @@ import sqlite3
 
 import pytest
 
-from app import database, services
+from app import database, seed, services
 from app.services import (Conflict, IdempotencyMismatch, InsufficientStock, InvalidState,
                           NotFound, ValidationFailure)
 from conftest import stock
@@ -344,8 +344,8 @@ def test_reconcile_detects_drift(world):
 
 # ---------------------------------------------------------------- seeding
 def test_seed_is_idempotent_and_consistent(db):
-    assert database.seed_db() is True
-    assert database.seed_db() is False
+    assert seed.seed_db() is True
+    assert seed.seed_db() is False
     assert services.list_products()["total"] == 12
     assert services.list_warehouses()["total"] == 3
     assert services.low_stock_alerts()["count"] >= 4

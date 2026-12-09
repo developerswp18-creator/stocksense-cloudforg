@@ -9,7 +9,7 @@ from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from . import database, routes, services
+from . import database, routes, seed, services
 
 log = logging.getLogger("stocksense")
 
@@ -38,7 +38,7 @@ async def _sweeper(interval: float) -> None:
 async def lifespan(app: FastAPI):
     database.init_db()
     if os.environ.get("SEED_ON_STARTUP", "true").lower() not in ("0", "false", "no"):
-        if database.seed_db():
+        if seed.seed_db():
             log.info("Seeded sample products, warehouses and stock")
     task = None
     interval = float(os.environ.get("SWEEP_INTERVAL_SECONDS", "0") or 0)

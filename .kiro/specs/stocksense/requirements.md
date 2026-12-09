@@ -13,7 +13,7 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 - C1. Python 3.11+, FastAPI, SQLite (stdlib `sqlite3`).
 - C2. On every connection: `PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;`.
 - C3. Every mutating operation runs in one atomic transaction that takes the write lock up front (`BEGIN IMMEDIATE`) and uses guarded conditional updates. Concurrent requests must never oversell.
-- C4. Modules: `database.py`, `models.py`, `schemas.py`, `services.py`, `routes.py`, `main.py`.
+- C4. Modules: `database.py`, `models.py`, `schemas.py`, `services.py`, `routes.py`, `seed.py`, `main.py`.
 - C5. On startup the app creates the schema and seeds sample data if the database is empty. Seeding is idempotent.
 - C6. No UI.
 

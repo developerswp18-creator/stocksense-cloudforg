@@ -109,34 +109,3 @@ def init_db() -> None:
         conn.executescript(models.POST_MIGRATION_SCHEMA)
     finally:
         conn.close()
-
-
-def seed_db() -> bool:
-    """Populate sample data when the database is empty. Returns True if seeded."""
-    from . import services  # local import: services depends on this module
-
-    with write_tx() as conn:
-        if conn.execute("SELECT 1 FROM products LIMIT 1").fetchone():
-            return False
-        now = utcnow()
-        wh_ids = {}
-        for code, name, location in models.SEED_WAREHOUSES:
-            cur = conn.execute(
-                "INSERT INTO warehouses(code, name, location, created_at) VALUES (?,?,?,?)",
-                (code, name, location, now),
-            )
-            wh_ids[code] = cur.lastrowid
-        for sku, name, desc, unit, levels in models.SEED_PRODUCTS:
-            cur = conn.execute(
-                "INSERT INTO products(sku, name, description, unit, created_at) VALUES (?,?,?,?,?)",
-                (sku, name, desc, unit, now),
-            )
-            pid = cur.lastrowid
-            for code, qty, threshold in levels:
-                wid = wh_ids[code]
-                services._set_threshold(conn, pid, wid, threshold)
-                if qty > 0:
-                    services._apply_delta(
-                        conn, pid, wid, "INBOUND", qty, 0, "Initial stock (seed)", None, None
-                    )
-        return True
