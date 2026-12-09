@@ -75,11 +75,15 @@ def test_sweep_racing_with_cancel_releases_exactly_once(world):
         return services.release_expired_orders()["count"]
 
     def cancel(_):
-        return services.cancel_order(o["id"])["status"]
+        try:
+            return services.cancel_order(o["id"])["status"]
+        except InvalidState:                                          # lost the race to the sweeper/another cancel
+            return "lost"
 
     with ThreadPoolExecutor(8) as pool:
         futs = [pool.submit(sweep, i) for i in range(4)] + [pool.submit(cancel, i) for i in range(4)]
-        [f.result() for f in futs]
+        outcomes = [f.result() for f in futs]
+    assert outcomes[4:].count("CANCELLED") + sum(outcomes[:4]) == 1   # exactly one release happened
     assert stock(p, w) == (10, 0)                                    # released once, not eight times
 
 

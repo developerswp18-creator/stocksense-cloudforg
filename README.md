@@ -108,8 +108,8 @@ erDiagram
 
 - **Allocation** (`services.allocate`): preferred warehouse if it covers the line, else best-fit single warehouse (smallest sufficient stock), else greedy split largest-first. Orders are all-or-nothing, and the 409 reports every short line.
 - **Ledger invariant**: every movement stores `available_delta` and `reserved_delta`. `GET /stock/reconcile` checks `SUM(deltas) == current quantities` for every level. The test fixtures assert this after every test.
-- **Order state machine**: `RESERVED -> CONFIRMED | CANCELLED`, claimed by `UPDATE ... WHERE status='RESERVED'`. Repeating a transition is a no-op. Opposite transitions return 409.
-- **Idempotency**: key lookup, reservation and key insert share one transaction. Same key and same body replays the result (including a failed one). Same key and a different body returns 422.
+- **Order state machine**: `RESERVED -> CONFIRMED | CANCELLED`, claimed by `UPDATE ... WHERE status='RESERVED'`. Any repeat or opposite transition returns 409, so stock moves exactly once.
+- **Idempotency**: key lookup, reservation and key insert share one transaction. Same key and same body replays the same order (current status) or the same failure. Same key and a different body returns 422.
 
 ## Trade-offs
 

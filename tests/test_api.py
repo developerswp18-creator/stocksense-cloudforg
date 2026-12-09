@@ -83,7 +83,7 @@ def test_movements_and_transfer(client):
     mv = client.get("/movements", params={"ref_type": "TRANSFER", "ref_id": t.json()["id"]}).json()
     assert mv["total"] == 2
     same = client.post("/transfers", json={"product_id": 3, "from_warehouse_id": 1, "to_warehouse_id": 1, "qty": 1})
-    assert same.status_code == 422
+    assert same.status_code == 400
 
 
 def test_threshold_and_alert_flag(client):

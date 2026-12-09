@@ -16,6 +16,7 @@ MAX_QTY = 1_000_000
 MAX_LINES = 100
 MAX_PAGE = 500
 MAX_TTL = 30 * 24 * 3600
+MAX_ID = 2**63 - 1  # SQLite INTEGER range; larger ids would crash the driver
 MAX_CSV_ROWS = 5000
 
 
@@ -32,6 +33,10 @@ class DomainError(Exception):
 
     def body(self) -> dict:
         return {"error": {"code": self.code, "message": self.message, "details": self.details}}
+
+
+class BadRequest(DomainError):
+    status_code, code = 400, "BAD_REQUEST"
 
 
 class NotFound(DomainError):
@@ -67,6 +72,10 @@ def _row(r: Optional[sqlite3.Row]) -> Optional[dict]:
     return dict(r) if r is not None else None
 
 
+def _id_ok(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= MAX_ID
+
+
 def _check_qty(value: Any, field: str = "qty") -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ValidationFailure(f"{field} must be an integer")
@@ -82,14 +91,14 @@ def _page(limit: int, offset: int) -> tuple[int, int]:
 
 
 def _require_product(conn, product_id: int) -> dict:
-    r = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+    r = None if not _id_ok(product_id) else conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
     if r is None:
         raise NotFound(f"Product {product_id} not found", {"product_id": product_id})
     return dict(r)
 
 
 def _require_warehouse(conn, warehouse_id: int) -> dict:
-    r = conn.execute("SELECT * FROM warehouses WHERE id=?", (warehouse_id,)).fetchone()
+    r = None if not _id_ok(warehouse_id) else conn.execute("SELECT * FROM warehouses WHERE id=?", (warehouse_id,)).fetchone()
     if r is None:
         raise NotFound(f"Warehouse {warehouse_id} not found", {"warehouse_id": warehouse_id})
     return dict(r)
@@ -255,6 +264,14 @@ def _stock_dict(r: sqlite3.Row) -> dict:
     return d
 
 
+def _check_filters(conn, product_id: Optional[int], warehouse_id: Optional[int]) -> None:
+    """Filtering by an id that does not exist is a 404, not an empty 200."""
+    if product_id is not None:
+        _require_product(conn, product_id)
+    if warehouse_id is not None:
+        _require_warehouse(conn, warehouse_id)
+
+
 def list_stock(
     product_id: Optional[int] = None,
     warehouse_id: Optional[int] = None,
@@ -272,6 +289,7 @@ def list_stock(
         where.append("s.available_qty <= s.reorder_threshold")
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     with read_conn() as conn:
+        _check_filters(conn, product_id, warehouse_id)
         total = conn.execute(
             "SELECT COUNT(*) FROM stock_levels s" + clause, params
         ).fetchone()[0]
@@ -316,7 +334,8 @@ def set_threshold(
         _require_product(conn, product_id)
         _require_warehouse(conn, warehouse_id)
         if expected_version is not None and (
-            isinstance(expected_version, bool) or not isinstance(expected_version, int) or expected_version < 0
+            isinstance(expected_version, bool) or not isinstance(expected_version, int)
+            or not 0 <= expected_version <= MAX_ID
         ):
             raise ValidationFailure("expected version must be a non-negative integer")
         _set_threshold(conn, product_id, warehouse_id, threshold, expected_version)
@@ -438,7 +457,10 @@ def list_movements(
     if date_to:
         where.append("created_at <= ?"); params.append(date_to)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
+    if ref_id is not None and not _id_ok(ref_id):
+        raise ValidationFailure("ref_id must be a positive integer within the 64-bit range")
     with read_conn() as conn:
+        _check_filters(conn, product_id, warehouse_id)
         total = conn.execute("SELECT COUNT(*) FROM stock_movements" + clause, params).fetchone()[0]
         rows = conn.execute(
             "SELECT * FROM stock_movements" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
@@ -507,7 +529,7 @@ def _request_hash(merged, customer_ref, preferred, ttl_seconds=None) -> str:
 
 
 def get_order_in(conn, order_id: int) -> dict:
-    o = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+    o = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone() if _id_ok(order_id) else None
     if o is None:
         raise NotFound(f"Order {order_id} not found", {"order_id": order_id})
     out = dict(o)
@@ -609,7 +631,8 @@ def reserve_order(
                     raise InsufficientStock(
                         body["message"], body.get("details"), headers={"Idempotent-Replay": "true"}
                     )
-                return body, True
+                # same order id and allocations; status reflects any later cancel/confirm
+                return get_order_in(conn, row["order_id"]), True
 
         conn.execute("SAVEPOINT reserve")
         try:
@@ -657,11 +680,14 @@ def list_orders(status: Optional[str] = None, limit: int = 100, offset: int = 0)
 
 
 def _transition(order_id: int, target: str, expired: bool = False) -> dict:
-    """RESERVED -> CONFIRMED (fulfil) or CANCELLED (release); repeats are no-ops.
+    """RESERVED -> CONFIRMED (fulfil) or CANCELLED (release). Everything else is 409.
 
-    The status flip is a conditional UPDATE, so of any concurrent confirm/cancel
-    pair exactly one claims the order.
+    The status flip is a conditional UPDATE, so of any set of concurrent confirm/cancel
+    calls exactly one claims the order; every other caller gets InvalidState and
+    stock is moved exactly once.
     """
+    if not _id_ok(order_id):
+        raise NotFound(f"Order {order_id} not found", {"order_id": order_id})
     with write_tx() as conn:
         head = conn.execute("SELECT status, expires_at FROM orders WHERE id=?", (order_id,)).fetchone()
         if head is None:
@@ -678,10 +704,8 @@ def _transition(order_id: int, target: str, expired: bool = False) -> dict:
         )
         if cur.rowcount == 0:
             current = conn.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()["status"]
-            if current == target:
-                return get_order_in(conn, order_id)
             raise InvalidState(
-                f"Order {order_id} is {current} and cannot become {target}",
+                f"Order {order_id} is already {current}, it cannot become {target}",
                 {"order_id": order_id, "current_status": current, "requested_status": target},
             )
         rows = conn.execute(
@@ -734,7 +758,10 @@ def transfer_stock(
 ) -> dict:
     _check_qty(qty)
     if from_warehouse_id == to_warehouse_id:
-        raise ValidationFailure("source and destination warehouse must differ")
+        raise BadRequest(
+            "source and destination warehouse must differ",
+            {"from_warehouse_id": from_warehouse_id, "to_warehouse_id": to_warehouse_id},
+        )
     with write_tx() as conn:
         _require_product(conn, product_id)
         _require_warehouse(conn, from_warehouse_id)
@@ -765,7 +792,7 @@ def transfer_stock(
 
 
 def _transfer_in(conn, tid: int) -> dict:
-    r = conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
+    r = conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone() if _id_ok(tid) else None
     if r is None:
         raise NotFound(f"Transfer {tid} not found", {"transfer_id": tid})
     t = dict(r)
@@ -786,6 +813,7 @@ def list_transfers(product_id: Optional[int] = None, limit: int = 100, offset: i
     limit, offset = _page(limit, offset)
     clause, params = (" WHERE product_id=?", [product_id]) if product_id is not None else ("", [])
     with read_conn() as conn:
+        _check_filters(conn, product_id, None)
         total = conn.execute("SELECT COUNT(*) FROM transfers" + clause, params).fetchone()[0]
         ids = [r["id"] for r in conn.execute(
             "SELECT id FROM transfers" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?", params + [limit, offset])]
@@ -807,6 +835,7 @@ def low_stock_alerts(
         where.append("s.product_id = ?"); params.append(product_id)
     clause = (" WHERE " + " AND ".join(where)) if where else ""
     with read_conn() as conn:
+        _check_filters(conn, product_id, warehouse_id)
         if aggregate:
             rows = conn.execute(
                 "SELECT s.product_id, p.sku, p.name AS product_name, SUM(s.available_qty) AS available_qty,"

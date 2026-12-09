@@ -72,7 +72,8 @@ def test_concurrent_confirm_and_cancel_exactly_one_wins(world):
     final = services.get_order(o["id"])["status"]
     assert final in ("CONFIRMED", "CANCELLED")
     wrong = "CANCELLED" if final == "CONFIRMED" else "CONFIRMED"
-    assert sum(1 for r in results if r[0] == "INVALID_STATE") == 10
+    assert sum(1 for r in results if r[0] == "ok") == 1                 # exactly one caller wins
+    assert sum(1 for r in results if r[0] == "INVALID_STATE") == 19     # everyone else gets 409
     assert wrong not in {r[1]["status"] for r in results if r[0] == "ok"}
     # stock reflects exactly one outcome, never both
     assert stock(p, w) == ((6, 0) if final == "CONFIRMED" else (10, 0))

@@ -21,6 +21,7 @@ def _err(code: int, description: str, example_code: str, example_details: Option
     }
 
 
+E400 = {400: _err(400, "Bad request", "BAD_REQUEST", {"from_warehouse_id": 1, "to_warehouse_id": 1})}
 E404 = {404: _err(404, "Resource not found", "NOT_FOUND", {"product_id": 999})}
 E409 = {409: _err(409, "Conflict", "CONFLICT")}
 E422 = {422: _err(422, "Validation error", "VALIDATION_ERROR")}
@@ -230,7 +231,8 @@ def get_order(order_id: int):
 
 @orders.post("/{order_id}/cancel", response_model=schemas.OrderOut,
              summary="Cancel an order and release its reservation",
-             description="Valid from RESERVED. Repeating the call is a no-op. A CONFIRMED order returns 409.",
+             description="Valid from RESERVED only. An already CANCELLED or CONFIRMED order returns 409, "
+                         "and stock is never released twice.",
              responses={**E404, **E409})
 def cancel_order(order_id: int):
     return services.cancel_order(order_id)
@@ -238,8 +240,8 @@ def cancel_order(order_id: int):
 
 @orders.post("/{order_id}/confirm", response_model=schemas.OrderOut,
              summary="Confirm (fulfil) an order",
-             description="Valid from RESERVED: reserved stock leaves the warehouse. Repeating the call is a "
-                         "no-op. A CANCELLED order returns 409.",
+             description="Valid from RESERVED only: reserved stock leaves the warehouse. An already CONFIRMED "
+                         "or CANCELLED order returns 409. An unknown order returns 404.",
              responses={**E404, **E409})
 def confirm_order(order_id: int):
     return services.confirm_order(order_id)
@@ -252,8 +254,9 @@ transfers = APIRouter(prefix="/transfers", tags=["Transfers"])
 @transfers.post("", response_model=schemas.TransferOut, status_code=201,
                 summary="Atomically transfer stock between warehouses",
                 description="Moves *available* stock only (reserved stock cannot be transferred). Writes two "
-                            "linked movements, TRANSFER_OUT and TRANSFER_IN, in one transaction.",
-                responses={**E404, **E_STOCK, **E422, **E503})
+                            "linked movements, TRANSFER_OUT and TRANSFER_IN, in one transaction. Same source "
+                            "and destination returns 400.",
+                responses={**E400, **E404, **E_STOCK, **E422, **E503})
 def create_transfer(body: schemas.TransferCreate):
     return services.transfer_stock(body.product_id, body.from_warehouse_id, body.to_warehouse_id,
                                    body.qty, body.note)

@@ -37,7 +37,7 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 - R3.1 `POST /orders` with N lines (product, qty) reserves stock, optionally with a `preferred_warehouse_id`.
 - R3.2 Reservation is all-or-nothing across lines. If any line cannot be satisfied, nothing is reserved and the response lists the shortfall per line.
 - R3.3 A line may be allocated across several warehouses when no single warehouse can cover it. The allocation per warehouse is stored and returned.
-- R3.4 Order states: `RESERVED -> CONFIRMED` (fulfil) or `RESERVED -> CANCELLED` (release). Other transitions return 409. Repeating the same transition is idempotent and returns the current order.
+- R3.4 Order states: `RESERVED -> CONFIRMED` (fulfil) or `RESERVED -> CANCELLED` (release). Every other transition returns 409, including repeating one (cancel a cancelled order, confirm a confirmed one, cancel a fulfilled one, confirm a cancelled one). Stock moves exactly once. An unknown order returns 404. Safe retries of order *creation* use the idempotency key (R7.2).
 - R3.5 Cancel releases exactly the quantities and warehouses that were reserved. Confirm consumes them.
 - R3.6 Validation: qty is an integer >= 1, at least one line, no more than 100 lines, duplicate products in one order are merged, unknown products return 404.
 
@@ -49,7 +49,7 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 
 ### R5. Warehouse transfers
 - R5.1 `POST /transfers` moves qty of a product from warehouse A to B atomically.
-- R5.2 Source and destination must differ. Source needs enough `available_qty`. Reserved stock cannot be transferred.
+- R5.2 Source and destination must differ (400 `BAD_REQUEST`). Source needs enough `available_qty`. Reserved stock cannot be transferred.
 - R5.3 Two linked movements (TRANSFER_OUT, TRANSFER_IN) share a `transfer_id`. Total quantity across warehouses is unchanged.
 - R5.4 Concurrent opposing transfers (A to B and B to A) cannot deadlock or corrupt quantities.
 
@@ -66,12 +66,13 @@ Intelligent multi-warehouse inventory engine. Backend only. Scoring: problem sol
 | Ops | `GET /health`, `GET /stock/reconcile` |
 
 - R6.1 Consistent error body: `{"error": {"code": "...", "message": "...", "details": {...}}}`.
-- R6.2 Status codes: 201 created, 200 ok, 404 not found, 409 conflict (insufficient stock, bad state, duplicate), 422 validation, 503 lock contention.
+- R6.2 Status codes: 201 created, 200 ok, 400 bad request (same-warehouse transfer), 404 not found, 409 conflict (insufficient stock, bad state, duplicate, version conflict), 422 validation (non-positive or non-integer quantities, missing reason), 503 lock contention.
+- R6.3 Filtering or querying by a product, warehouse, order or transfer id that does not exist returns 404, never an empty 200. Ids outside the 64-bit range are treated as not found (never a 500).
 
 ### R7. Bonus features (all required)
 - R7.1 **Low-stock alerts**: a stock level is low when `available_qty <= reorder_threshold`. `GET /alerts/low-stock` lists them, with an optional per-product aggregate view. Stock responses carry a `low_stock` flag.
 - R7.2 **Idempotent reservations**: `POST /orders` accepts an `Idempotency-Key` header or `idempotency_key` field.
-  - Same key and same payload returns the original response with 200 and the header `Idempotent-Replay: true`, and reserves nothing new.
+  - Same key and same payload returns the original order (same id and allocations, current status) with 200 and the header `Idempotent-Replay: true`, and reserves nothing new.
   - Same key and different payload returns 422.
   - Concurrent duplicates with the same key produce exactly one order.
   - A failed (insufficient stock) result is also replayed, as a deterministic response.

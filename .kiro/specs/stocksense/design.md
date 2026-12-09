@@ -125,10 +125,10 @@ stateDiagram-v2
   [*] --> RESERVED: POST /orders
   RESERVED --> CONFIRMED: confirm (FULFIL: reserved -= q)
   RESERVED --> CANCELLED: cancel (RELEASE: available += q, reserved -= q)
-  CONFIRMED --> CONFIRMED: repeat = no-op
-  CANCELLED --> CANCELLED: repeat = no-op
+  CONFIRMED --> [*]: any further confirm/cancel = 409
+  CANCELLED --> [*]: any further confirm/cancel = 409
 ```
-Transition is claimed with `UPDATE orders SET status=:new WHERE id=:id AND status='RESERVED'`. If `rowcount == 0`, read the status: same target means return as-is (idempotent), otherwise 409 `InvalidState`. This makes concurrent confirm and cancel safe: exactly one wins. Releasing and fulfilling iterate the stored `reservations`, so quantities always match what was reserved, with the reserved-side guarded by `reserved_qty >= :q`.
+Transition is claimed with `UPDATE orders SET status=:new WHERE id=:id AND status='RESERVED'`. If `rowcount == 0`, the order is already terminal, so the call is a 409 `InvalidState` (a repeat of the same transition included). Of any number of concurrent confirm and cancel calls exactly one wins and stock moves once. Releasing and fulfilling iterate the stored `reservations`, so quantities always match what was reserved, with the reserved-side guarded by `reserved_qty >= :q`.
 
 ### 6.3 Idempotent reservation
 Within the same `BEGIN IMMEDIATE` transaction as the reservation:

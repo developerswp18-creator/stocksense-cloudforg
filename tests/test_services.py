@@ -123,12 +123,14 @@ def test_state_machine(world):
     services.record_movement("INBOUND", p, w, 10)
     o, _ = services.reserve_order([{"product_id": p, "qty": 2}])
     services.confirm_order(o["id"])
-    assert services.confirm_order(o["id"])["status"] == "CONFIRMED"   # repeat is a no-op
+    with pytest.raises(InvalidState):                                 # repeat confirm is a 409
+        services.confirm_order(o["id"])
     with pytest.raises(InvalidState):
         services.cancel_order(o["id"])
     o2, _ = services.reserve_order([{"product_id": p, "qty": 2}])
     services.cancel_order(o2["id"])
-    assert services.cancel_order(o2["id"])["status"] == "CANCELLED"
+    with pytest.raises(InvalidState):                                 # repeat cancel is a 409
+        services.cancel_order(o2["id"])
     assert stock(p, w) == (8, 0)                                      # repeat did not double-release
     with pytest.raises(InvalidState):
         services.confirm_order(o2["id"])
@@ -258,7 +260,7 @@ def test_transfer_moves_stock_with_linked_movements(world):
 def test_transfer_validation_and_atomicity(world):
     p, a, b = world["p1"], world["w1"], world["w2"]
     services.record_movement("INBOUND", p, a, 10)
-    with pytest.raises(ValidationFailure):
+    with pytest.raises(services.BadRequest):
         services.transfer_stock(p, a, a, 1)
     with pytest.raises(InsufficientStock):
         services.transfer_stock(p, a, b, 11)

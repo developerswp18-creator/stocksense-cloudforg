@@ -1,9 +1,13 @@
 """Pydantic request/response models with OpenAPI examples."""
-from typing import List, Literal, Optional
+from typing import Annotated, List, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 MAX_QTY = 1_000_000
+
+# strict=True: "5", 5.0 and true are rejected, only real JSON integers pass
+PosQty = Annotated[int, Field(strict=True, ge=1, le=MAX_QTY)]
+SignedQty = Annotated[int, Field(strict=True, ge=-MAX_QTY, le=MAX_QTY)]
 
 
 def _ex(*examples):
@@ -32,9 +36,20 @@ class MovementCreate(BaseModel):
     type: Literal["INBOUND", "OUTBOUND", "ADJUSTMENT"]
     product_id: int
     warehouse_id: int
-    quantity: int = Field(..., description="> 0 for INBOUND/OUTBOUND; signed non-zero for ADJUSTMENT",
-                          ge=-MAX_QTY, le=MAX_QTY)
+    quantity: SignedQty = Field(..., description="> 0 for INBOUND/OUTBOUND; signed non-zero for ADJUSTMENT")
     reason: Optional[str] = Field(None, max_length=500, description="Required for ADJUSTMENT")
+
+    @model_validator(mode="after")
+    def _check_quantity_for_type(self):
+        if self.type == "ADJUSTMENT":
+            if self.quantity == 0:
+                raise ValueError("adjustment quantity must not be zero")
+            if not (self.reason or "").strip():
+                raise ValueError("reason is required for ADJUSTMENT")
+        elif self.quantity <= 0:
+            raise ValueError(f"{self.type} quantity must be greater than 0")
+        return self
+
     model_config = _ex(
         {"type": "INBOUND", "product_id": 1, "warehouse_id": 1, "quantity": 50, "reason": "PO-2026-118"},
         {"type": "ADJUSTMENT", "product_id": 1, "warehouse_id": 1, "quantity": -2,
@@ -44,7 +59,7 @@ class MovementCreate(BaseModel):
 
 class OrderLineIn(BaseModel):
     product_id: int
-    qty: int = Field(..., ge=1, le=MAX_QTY)
+    qty: PosQty
 
 
 class OrderCreate(BaseModel):
@@ -71,7 +86,7 @@ class TransferCreate(BaseModel):
     product_id: int
     from_warehouse_id: int
     to_warehouse_id: int
-    qty: int = Field(..., ge=1, le=MAX_QTY)
+    qty: PosQty
     note: Optional[str] = Field(None, max_length=500)
     model_config = _ex({"product_id": 3, "from_warehouse_id": 1, "to_warehouse_id": 3, "qty": 20,
                         "note": "Rebalance ahead of festive sale"})
