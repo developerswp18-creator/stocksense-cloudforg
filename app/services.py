@@ -4,6 +4,7 @@ Every quantity change goes through ``_apply_delta``, which performs a guarded
 UPDATE and writes the ledger row in the same transaction.
 """
 import csv
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -18,6 +19,9 @@ MAX_PAGE = 500
 MAX_TTL = 30 * 24 * 3600
 MAX_ID = 2**63 - 1  # SQLite INTEGER range; larger ids would crash the driver
 MAX_CSV_ROWS = 5000
+MOVEMENT_TYPES = ("INBOUND", "OUTBOUND", "ADJUSTMENT", "RESERVE", "RELEASE", "FULFIL", "TRANSFER_OUT",
+                  "TRANSFER_IN")
+REF_TYPES = ("ORDER", "TRANSFER")
 
 
 # ------------------------------------------------------------------ errors
@@ -82,6 +86,35 @@ def _check_qty(value: Any, field: str = "qty") -> int:
     if value < 1 or value > MAX_QTY:
         raise ValidationFailure(f"{field} must be between 1 and {MAX_QTY}")
     return value
+
+
+def _text(value: Any, field: str, max_len: int, required: bool = False) -> Optional[str]:
+    """Bound free-text input at the service layer too, so direct callers cannot bypass the HTTP schema."""
+    if value is None:
+        if required:
+            raise ValidationFailure(f"{field} is required")
+        return None
+    if not isinstance(value, str):
+        raise ValidationFailure(f"{field} must be a string")
+    value = value.strip()
+    if required and not value:
+        raise ValidationFailure(f"{field} is required")
+    if len(value) > max_len:
+        raise ValidationFailure(f"{field} must be at most {max_len} characters")
+    return value
+
+
+def _iso(value: Optional[str], field: str) -> Optional[str]:
+    """Parse an ISO-8601 date/time (naive means UTC) into the stored fixed-width UTC format."""
+    if value is None or value == "":
+        return None
+    try:
+        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        raise ValidationFailure(f"{field} must be an ISO-8601 date or timestamp", {field: value})
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).isoformat(timespec="milliseconds")
 
 
 def _page(limit: int, offset: int) -> tuple[int, int]:
@@ -193,14 +226,15 @@ def _apply_delta(
 
 # --------------------------------------------------------- products / warehouses
 def create_product(sku: str, name: str, description: Optional[str] = None, unit: str = "unit") -> dict:
-    sku, name = (sku or "").strip(), (name or "").strip()
-    if not sku or not name:
-        raise ValidationFailure("sku and name are required")
+    sku = _text(sku, "sku", 64, required=True)
+    name = _text(name, "name", 200, required=True)
+    description = _text(description, "description", 1000)
+    unit = _text(unit, "unit", 32) or "unit"
     with write_tx() as conn:
         try:
             cur = conn.execute(
                 "INSERT INTO products(sku, name, description, unit, created_at) VALUES (?,?,?,?,?)",
-                (sku, name, description, unit or "unit", utcnow()),
+                (sku, name, description, unit, utcnow()),
             )
         except sqlite3.IntegrityError:
             raise Conflict(f"Product with sku '{sku}' already exists", {"sku": sku})
@@ -221,9 +255,9 @@ def get_product(product_id: int) -> dict:
 
 
 def create_warehouse(code: str, name: str, location: Optional[str] = None) -> dict:
-    code, name = (code or "").strip(), (name or "").strip()
-    if not code or not name:
-        raise ValidationFailure("code and name are required")
+    code = _text(code, "code", 32, required=True)
+    name = _text(name, "name", 200, required=True)
+    location = _text(location, "location", 200)
     with write_tx() as conn:
         try:
             cur = conn.execute(
@@ -356,6 +390,7 @@ def record_movement(
     """INBOUND / OUTBOUND (quantity > 0) or ADJUSTMENT (signed, non-zero, reason required)."""
     if mtype not in ("INBOUND", "OUTBOUND", "ADJUSTMENT"):
         raise ValidationFailure("type must be INBOUND, OUTBOUND or ADJUSTMENT")
+    reason = _text(reason, "reason", 500)
     if mtype == "ADJUSTMENT":
         if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity == 0 or abs(quantity) > MAX_QTY:
             raise ValidationFailure(f"adjustment quantity must be a non-zero integer, |q| <= {MAX_QTY}")
@@ -447,6 +482,13 @@ def list_movements(
     offset: int = 0,
 ) -> dict:
     limit, offset = _page(limit, offset)
+    if mtype is not None and mtype not in MOVEMENT_TYPES:
+        raise ValidationFailure(f"type must be one of {', '.join(MOVEMENT_TYPES)}")
+    if ref_type is not None and ref_type not in REF_TYPES:
+        raise ValidationFailure("ref_type must be ORDER or TRANSFER")
+    date_from, date_to = _iso(date_from, "date_from"), _iso(date_to, "date_to")
+    if date_from and date_to and date_from > date_to:
+        raise ValidationFailure("date_from must not be after date_to")
     where, params = [], []
     for col, val in (("product_id", product_id), ("warehouse_id", warehouse_id), ("type", mtype),
                      ("ref_type", ref_type), ("ref_id", ref_id)):
@@ -602,6 +644,7 @@ def reserve_order(
     serialise and exactly one order is created.
     """
     merged = _normalize_lines(lines)
+    customer_ref = _text(customer_ref, "customer_ref", 100)
     if idempotency_key is not None:
         idempotency_key = idempotency_key.strip()
         if not idempotency_key or len(idempotency_key) > 255:
@@ -757,6 +800,7 @@ def transfer_stock(
     product_id: int, from_warehouse_id: int, to_warehouse_id: int, qty: int, note: Optional[str] = None
 ) -> dict:
     _check_qty(qty)
+    note = _text(note, "note", 500)
     if from_warehouse_id == to_warehouse_id:
         raise BadRequest(
             "source and destination warehouse must differ",
