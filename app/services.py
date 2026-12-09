@@ -1,0 +1,727 @@
+"""Business logic. Framework-free: takes and returns plain dicts.
+
+Every quantity change goes through ``_apply_delta``, which performs a guarded
+UPDATE and writes the ledger row in the same transaction.
+"""
+import hashlib
+import json
+import sqlite3
+from typing import Any, Iterable, Optional
+
+from .database import read_conn, utcnow, write_tx
+
+MAX_QTY = 1_000_000
+MAX_LINES = 100
+MAX_PAGE = 500
+
+
+# ------------------------------------------------------------------ errors
+class DomainError(Exception):
+    status_code = 400
+    code = "ERROR"
+
+    def __init__(self, message: str, details: Optional[dict] = None, headers: Optional[dict] = None):
+        super().__init__(message)
+        self.message = message
+        self.details = details or {}
+        self.headers = headers or {}
+
+    def body(self) -> dict:
+        return {"error": {"code": self.code, "message": self.message, "details": self.details}}
+
+
+class NotFound(DomainError):
+    status_code, code = 404, "NOT_FOUND"
+
+
+class Conflict(DomainError):
+    status_code, code = 409, "CONFLICT"
+
+
+class InsufficientStock(DomainError):
+    status_code, code = 409, "INSUFFICIENT_STOCK"
+
+
+class InvalidState(DomainError):
+    status_code, code = 409, "INVALID_STATE"
+
+
+class ValidationFailure(DomainError):
+    status_code, code = 422, "VALIDATION_ERROR"
+
+
+class IdempotencyMismatch(DomainError):
+    status_code, code = 422, "IDEMPOTENCY_KEY_REUSED"
+
+
+# ----------------------------------------------------------------- helpers
+def _row(r: Optional[sqlite3.Row]) -> Optional[dict]:
+    return dict(r) if r is not None else None
+
+
+def _check_qty(value: Any, field: str = "qty") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationFailure(f"{field} must be an integer")
+    if value < 1 or value > MAX_QTY:
+        raise ValidationFailure(f"{field} must be between 1 and {MAX_QTY}")
+    return value
+
+
+def _page(limit: int, offset: int) -> tuple[int, int]:
+    if not isinstance(limit, int) or not isinstance(offset, int) or limit < 1 or offset < 0:
+        raise ValidationFailure("limit must be >= 1 and offset >= 0")
+    return min(limit, MAX_PAGE), offset
+
+
+def _require_product(conn, product_id: int) -> dict:
+    r = conn.execute("SELECT * FROM products WHERE id=?", (product_id,)).fetchone()
+    if r is None:
+        raise NotFound(f"Product {product_id} not found", {"product_id": product_id})
+    return dict(r)
+
+
+def _require_warehouse(conn, warehouse_id: int) -> dict:
+    r = conn.execute("SELECT * FROM warehouses WHERE id=?", (warehouse_id,)).fetchone()
+    if r is None:
+        raise NotFound(f"Warehouse {warehouse_id} not found", {"warehouse_id": warehouse_id})
+    return dict(r)
+
+
+# ----------------------------------------------------- ledger core (private)
+def _set_threshold(conn, product_id: int, warehouse_id: int, threshold: int) -> None:
+    now = utcnow()
+    conn.execute(
+        "INSERT OR IGNORE INTO stock_levels(product_id, warehouse_id, available_qty, reserved_qty,"
+        " reorder_threshold, updated_at) VALUES (?,?,0,0,0,?)",
+        (product_id, warehouse_id, now),
+    )
+    conn.execute(
+        "UPDATE stock_levels SET reorder_threshold=?, updated_at=? WHERE product_id=? AND warehouse_id=?",
+        (threshold, now, product_id, warehouse_id),
+    )
+
+
+def _apply_delta(
+    conn,
+    product_id: int,
+    warehouse_id: int,
+    mtype: str,
+    a_delta: int,
+    r_delta: int,
+    reason: Optional[str],
+    ref_type: Optional[str],
+    ref_id: Optional[int],
+) -> int:
+    """Guarded quantity change plus immutable ledger row. Returns movement id.
+
+    The WHERE clause refuses any change that would drive a quantity negative,
+    so even without the surrounding write lock this could not oversell.
+    """
+    now = utcnow()
+    if a_delta > 0:
+        conn.execute(
+            "INSERT OR IGNORE INTO stock_levels(product_id, warehouse_id, available_qty, reserved_qty,"
+            " reorder_threshold, updated_at) VALUES (?,?,0,0,0,?)",
+            (product_id, warehouse_id, now),
+        )
+    cur = conn.execute(
+        "UPDATE stock_levels SET available_qty = available_qty + :a, reserved_qty = reserved_qty + :r,"
+        " updated_at = :now WHERE product_id = :p AND warehouse_id = :w"
+        " AND available_qty + :a >= 0 AND reserved_qty + :r >= 0",
+        {"a": a_delta, "r": r_delta, "now": now, "p": product_id, "w": warehouse_id},
+    )
+    if cur.rowcount == 0:
+        lvl = conn.execute(
+            "SELECT available_qty, reserved_qty FROM stock_levels WHERE product_id=? AND warehouse_id=?",
+            (product_id, warehouse_id),
+        ).fetchone()
+        raise InsufficientStock(
+            "Insufficient stock for this operation",
+            {
+                "product_id": product_id,
+                "warehouse_id": warehouse_id,
+                "available_qty": lvl["available_qty"] if lvl else 0,
+                "reserved_qty": lvl["reserved_qty"] if lvl else 0,
+                "available_delta": a_delta,
+                "reserved_delta": r_delta,
+            },
+        )
+    after = conn.execute(
+        "SELECT available_qty, reserved_qty FROM stock_levels WHERE product_id=? AND warehouse_id=?",
+        (product_id, warehouse_id),
+    ).fetchone()
+    cur = conn.execute(
+        "INSERT INTO stock_movements(product_id, warehouse_id, type, available_delta, reserved_delta,"
+        " available_after, reserved_after, reason, ref_type, ref_id, created_at)"
+        " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        (product_id, warehouse_id, mtype, a_delta, r_delta, after["available_qty"],
+         after["reserved_qty"], reason, ref_type, ref_id, now),
+    )
+    return cur.lastrowid
+
+
+# --------------------------------------------------------- products / warehouses
+def create_product(sku: str, name: str, description: Optional[str] = None, unit: str = "unit") -> dict:
+    sku, name = (sku or "").strip(), (name or "").strip()
+    if not sku or not name:
+        raise ValidationFailure("sku and name are required")
+    with write_tx() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO products(sku, name, description, unit, created_at) VALUES (?,?,?,?,?)",
+                (sku, name, description, unit or "unit", utcnow()),
+            )
+        except sqlite3.IntegrityError:
+            raise Conflict(f"Product with sku '{sku}' already exists", {"sku": sku})
+        return _require_product(conn, cur.lastrowid)
+
+
+def list_products(limit: int = 100, offset: int = 0) -> dict:
+    limit, offset = _page(limit, offset)
+    with read_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+        rows = conn.execute("SELECT * FROM products ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
+        return {"items": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def get_product(product_id: int) -> dict:
+    with read_conn() as conn:
+        return _require_product(conn, product_id)
+
+
+def create_warehouse(code: str, name: str, location: Optional[str] = None) -> dict:
+    code, name = (code or "").strip(), (name or "").strip()
+    if not code or not name:
+        raise ValidationFailure("code and name are required")
+    with write_tx() as conn:
+        try:
+            cur = conn.execute(
+                "INSERT INTO warehouses(code, name, location, created_at) VALUES (?,?,?,?)",
+                (code, name, location, utcnow()),
+            )
+        except sqlite3.IntegrityError:
+            raise Conflict(f"Warehouse with code '{code}' already exists", {"code": code})
+        return _require_warehouse(conn, cur.lastrowid)
+
+
+def list_warehouses(limit: int = 100, offset: int = 0) -> dict:
+    limit, offset = _page(limit, offset)
+    with read_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM warehouses").fetchone()[0]
+        rows = conn.execute("SELECT * FROM warehouses ORDER BY id LIMIT ? OFFSET ?", (limit, offset))
+        return {"items": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def get_warehouse(warehouse_id: int) -> dict:
+    with read_conn() as conn:
+        return _require_warehouse(conn, warehouse_id)
+
+
+# --------------------------------------------------------------------- stock
+_STOCK_SELECT = (
+    "SELECT s.product_id, p.sku, p.name AS product_name, s.warehouse_id, w.code AS warehouse_code,"
+    " s.available_qty, s.reserved_qty, s.reorder_threshold,"
+    " (s.available_qty <= s.reorder_threshold) AS low_stock, s.updated_at"
+    " FROM stock_levels s JOIN products p ON p.id = s.product_id"
+    " JOIN warehouses w ON w.id = s.warehouse_id"
+)
+
+
+def _stock_dict(r: sqlite3.Row) -> dict:
+    d = dict(r)
+    d["low_stock"] = bool(d["low_stock"])
+    return d
+
+
+def list_stock(
+    product_id: Optional[int] = None,
+    warehouse_id: Optional[int] = None,
+    low_stock_only: bool = False,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    limit, offset = _page(limit, offset)
+    where, params = [], []
+    if product_id is not None:
+        where.append("s.product_id = ?"); params.append(product_id)
+    if warehouse_id is not None:
+        where.append("s.warehouse_id = ?"); params.append(warehouse_id)
+    if low_stock_only:
+        where.append("s.available_qty <= s.reorder_threshold")
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with read_conn() as conn:
+        total = conn.execute(
+            "SELECT COUNT(*) FROM stock_levels s" + clause, params
+        ).fetchone()[0]
+        rows = conn.execute(
+            _STOCK_SELECT + clause + " ORDER BY s.product_id, s.warehouse_id LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+        return {"items": [_stock_dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+def get_product_stock(product_id: int) -> dict:
+    with read_conn() as conn:
+        p = _require_product(conn, product_id)
+        rows = conn.execute(
+            _STOCK_SELECT + " WHERE s.product_id=? ORDER BY s.warehouse_id", (product_id,)
+        ).fetchall()
+        levels = [_stock_dict(r) for r in rows]
+    avail = sum(l["available_qty"] for l in levels)
+    resv = sum(l["reserved_qty"] for l in levels)
+    thr = sum(l["reorder_threshold"] for l in levels)
+    return {
+        "product_id": p["id"],
+        "sku": p["sku"],
+        "name": p["name"],
+        "warehouses": levels,
+        "totals": {
+            "available_qty": avail,
+            "reserved_qty": resv,
+            "on_hand_qty": avail + resv,
+            "reorder_threshold": thr,
+            "low_stock": avail <= thr,
+        },
+    }
+
+
+def set_threshold(product_id: int, warehouse_id: int, threshold: int) -> dict:
+    if isinstance(threshold, bool) or not isinstance(threshold, int) or threshold < 0 or threshold > MAX_QTY:
+        raise ValidationFailure(f"threshold must be an integer between 0 and {MAX_QTY}")
+    with write_tx() as conn:
+        _require_product(conn, product_id)
+        _require_warehouse(conn, warehouse_id)
+        _set_threshold(conn, product_id, warehouse_id, threshold)
+        r = conn.execute(
+            _STOCK_SELECT + " WHERE s.product_id=? AND s.warehouse_id=?", (product_id, warehouse_id)
+        ).fetchone()
+        return _stock_dict(r)
+
+
+# ----------------------------------------------------------------- movements
+def record_movement(
+    mtype: str,
+    product_id: int,
+    warehouse_id: int,
+    quantity: int,
+    reason: Optional[str] = None,
+) -> dict:
+    """INBOUND / OUTBOUND (quantity > 0) or ADJUSTMENT (signed, non-zero, reason required)."""
+    if mtype not in ("INBOUND", "OUTBOUND", "ADJUSTMENT"):
+        raise ValidationFailure("type must be INBOUND, OUTBOUND or ADJUSTMENT")
+    if mtype == "ADJUSTMENT":
+        if isinstance(quantity, bool) or not isinstance(quantity, int) or quantity == 0 or abs(quantity) > MAX_QTY:
+            raise ValidationFailure(f"adjustment quantity must be a non-zero integer, |q| <= {MAX_QTY}")
+        if not reason or not reason.strip():
+            raise ValidationFailure("reason is required for ADJUSTMENT")
+        delta = quantity
+    else:
+        _check_qty(quantity, "quantity")
+        delta = quantity if mtype == "INBOUND" else -quantity
+    with write_tx() as conn:
+        _require_product(conn, product_id)
+        _require_warehouse(conn, warehouse_id)
+        mid = _apply_delta(conn, product_id, warehouse_id, mtype, delta, 0, reason, None, None)
+        return _movement(conn, mid)
+
+
+def _movement(conn, movement_id: int) -> dict:
+    return dict(conn.execute("SELECT * FROM stock_movements WHERE id=?", (movement_id,)).fetchone())
+
+
+def list_movements(
+    product_id: Optional[int] = None,
+    warehouse_id: Optional[int] = None,
+    mtype: Optional[str] = None,
+    ref_type: Optional[str] = None,
+    ref_id: Optional[int] = None,
+    date_from: Optional[str] = None,
+    date_to: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+) -> dict:
+    limit, offset = _page(limit, offset)
+    where, params = [], []
+    for col, val in (("product_id", product_id), ("warehouse_id", warehouse_id), ("type", mtype),
+                     ("ref_type", ref_type), ("ref_id", ref_id)):
+        if val is not None:
+            where.append(f"{col} = ?"); params.append(val)
+    if date_from:
+        where.append("created_at >= ?"); params.append(date_from)
+    if date_to:
+        where.append("created_at <= ?"); params.append(date_to)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with read_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM stock_movements" + clause, params).fetchone()[0]
+        rows = conn.execute(
+            "SELECT * FROM stock_movements" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?",
+            params + [limit, offset],
+        ).fetchall()
+        return {"items": [dict(r) for r in rows], "total": total, "limit": limit, "offset": offset}
+
+
+# ------------------------------------------------------------ allocation algo
+def allocate(levels: Iterable[tuple[int, int]], qty: int, preferred: Optional[int] = None):
+    """Choose warehouses to cover ``qty``. Pure function.
+
+    levels: (warehouse_id, available_qty) pairs.
+    Strategy, in order:
+      1. preferred warehouse if it alone covers qty;
+      2. best fit: the single warehouse with the smallest sufficient stock
+         (keeps big stocks intact for big orders), ties by lowest id;
+      3. greedy split, largest stock first (fewest shipments), ties by id.
+    Returns [(warehouse_id, qty)] or None when total stock is insufficient.
+    """
+    levels = [(w, a) for w, a in levels if a > 0]
+    if sum(a for _, a in levels) < qty:
+        return None
+    if preferred is not None:
+        for w, a in levels:
+            if w == preferred and a >= qty:
+                return [(w, qty)]
+    fits = [(a, w) for w, a in levels if a >= qty]
+    if fits:
+        _, w = min(fits)
+        return [(w, qty)]
+    remaining, out = qty, []
+    for w, a in sorted(levels, key=lambda x: (-x[1], x[0])):
+        take = min(remaining, a)
+        out.append((w, take))
+        remaining -= take
+        if remaining == 0:
+            break
+    return out
+
+
+# -------------------------------------------------------------------- orders
+def _normalize_lines(lines: Any) -> list[tuple[int, int]]:
+    if not isinstance(lines, (list, tuple)) or not lines:
+        raise ValidationFailure("an order needs at least one line")
+    if len(lines) > MAX_LINES:
+        raise ValidationFailure(f"an order may have at most {MAX_LINES} lines")
+    merged: dict[int, int] = {}
+    for ln in lines:
+        pid = ln.get("product_id") if isinstance(ln, dict) else None
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            raise ValidationFailure("each line needs an integer product_id")
+        qty = _check_qty(ln.get("qty"), "qty")
+        merged[pid] = merged.get(pid, 0) + qty
+        if merged[pid] > MAX_QTY:
+            raise ValidationFailure(f"total qty per product must be <= {MAX_QTY}")
+    return sorted(merged.items())
+
+
+def _request_hash(merged, customer_ref, preferred) -> str:
+    canon = json.dumps(
+        {"lines": merged, "customer_ref": customer_ref, "preferred": preferred},
+        sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
+def get_order_in(conn, order_id: int) -> dict:
+    o = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+    if o is None:
+        raise NotFound(f"Order {order_id} not found", {"order_id": order_id})
+    out = dict(o)
+    lines = []
+    for ln in conn.execute("SELECT * FROM order_lines WHERE order_id=? ORDER BY product_id", (order_id,)):
+        allocs = conn.execute(
+            "SELECT warehouse_id, qty FROM reservations WHERE order_line_id=? ORDER BY warehouse_id",
+            (ln["id"],),
+        ).fetchall()
+        lines.append({
+            "product_id": ln["product_id"],
+            "qty": ln["qty"],
+            "allocations": [dict(a) for a in allocs],
+        })
+    out["lines"] = lines
+    return out
+
+
+def _reserve(conn, merged, customer_ref, preferred) -> dict:
+    if preferred is not None:
+        _require_warehouse(conn, preferred)
+    allocations: dict[int, list[tuple[int, int]]] = {}
+    shortfalls = []
+    for pid, qty in merged:
+        _require_product(conn, pid)
+        levels = [
+            (r["warehouse_id"], r["available_qty"])
+            for r in conn.execute(
+                "SELECT warehouse_id, available_qty FROM stock_levels WHERE product_id=? AND available_qty>0"
+                " ORDER BY warehouse_id", (pid,))
+        ]
+        plan = allocate(levels, qty, preferred)
+        if plan is None:
+            shortfalls.append({"product_id": pid, "requested": qty,
+                               "available": sum(a for _, a in levels)})
+        else:
+            allocations[pid] = plan
+    if shortfalls:
+        raise InsufficientStock("Insufficient stock to reserve the order", {"shortfalls": shortfalls})
+
+    now = utcnow()
+    oid = conn.execute(
+        "INSERT INTO orders(status, customer_ref, created_at, updated_at) VALUES ('RESERVED',?,?,?)",
+        (customer_ref, now, now),
+    ).lastrowid
+    for pid, qty in merged:
+        lid = conn.execute(
+            "INSERT INTO order_lines(order_id, product_id, qty) VALUES (?,?,?)", (oid, pid, qty)
+        ).lastrowid
+        for wid, q in allocations[pid]:
+            _apply_delta(conn, pid, wid, "RESERVE", -q, q, f"Reserved for order {oid}", "ORDER", oid)
+            conn.execute(
+                "INSERT INTO reservations(order_line_id, warehouse_id, qty) VALUES (?,?,?)", (lid, wid, q)
+            )
+    return get_order_in(conn, oid)
+
+
+def reserve_order(
+    lines: Any,
+    customer_ref: Optional[str] = None,
+    preferred_warehouse_id: Optional[int] = None,
+    idempotency_key: Optional[str] = None,
+) -> tuple[dict, bool]:
+    """Reserve stock for an order. Returns (order, replayed).
+
+    All-or-nothing. With an idempotency key, the key lookup, the reservation and
+    the key insert share one write transaction, so concurrent duplicates
+    serialise and exactly one order is created.
+    """
+    merged = _normalize_lines(lines)
+    if idempotency_key is not None:
+        idempotency_key = idempotency_key.strip()
+        if not idempotency_key or len(idempotency_key) > 255:
+            raise ValidationFailure("idempotency key must be 1-255 characters")
+    if preferred_warehouse_id is not None and (
+        isinstance(preferred_warehouse_id, bool) or not isinstance(preferred_warehouse_id, int)
+    ):
+        raise ValidationFailure("preferred_warehouse_id must be an integer")
+    rhash = _request_hash(merged, customer_ref, preferred_warehouse_id)
+
+    pending: Optional[InsufficientStock] = None
+    with write_tx() as conn:
+        if idempotency_key:
+            row = conn.execute("SELECT * FROM idempotency_keys WHERE key=?", (idempotency_key,)).fetchone()
+            if row is not None:
+                if row["request_hash"] != rhash:
+                    raise IdempotencyMismatch(
+                        "Idempotency key was already used with a different request",
+                        {"idempotency_key": idempotency_key},
+                    )
+                body = json.loads(row["response_json"])
+                if row["status_code"] >= 400:
+                    raise InsufficientStock(
+                        body["message"], body.get("details"), headers={"Idempotent-Replay": "true"}
+                    )
+                return body, True
+
+        conn.execute("SAVEPOINT reserve")
+        try:
+            order = _reserve(conn, merged, customer_ref, preferred_warehouse_id)
+        except InsufficientStock as exc:
+            conn.execute("ROLLBACK TO reserve")
+            conn.execute("RELEASE reserve")
+            if not idempotency_key:
+                raise
+            conn.execute(
+                "INSERT INTO idempotency_keys(key, request_hash, status_code, response_json, order_id, created_at)"
+                " VALUES (?,?,?,?,NULL,?)",
+                (idempotency_key, rhash, 409,
+                 json.dumps({"message": exc.message, "details": exc.details}), utcnow()),
+            )
+            pending = exc
+        else:
+            conn.execute("RELEASE reserve")
+            if idempotency_key:
+                conn.execute(
+                    "INSERT INTO idempotency_keys(key, request_hash, status_code, response_json, order_id,"
+                    " created_at) VALUES (?,?,?,?,?,?)",
+                    (idempotency_key, rhash, 201, json.dumps(order), order["id"], utcnow()),
+                )
+            return order, False
+    # transaction committed (so the failed key is stored); now surface the error
+    raise pending
+
+
+def get_order(order_id: int) -> dict:
+    with read_conn() as conn:
+        return get_order_in(conn, order_id)
+
+
+def list_orders(status: Optional[str] = None, limit: int = 100, offset: int = 0) -> dict:
+    limit, offset = _page(limit, offset)
+    if status is not None and status not in ("RESERVED", "CONFIRMED", "CANCELLED"):
+        raise ValidationFailure("status must be RESERVED, CONFIRMED or CANCELLED")
+    clause, params = (" WHERE status=?", [status]) if status else ("", [])
+    with read_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM orders" + clause, params).fetchone()[0]
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM orders" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?", params + [limit, offset])]
+        return {"items": [get_order_in(conn, i) for i in ids], "total": total, "limit": limit, "offset": offset}
+
+
+def _transition(order_id: int, target: str) -> dict:
+    """RESERVED -> CONFIRMED (fulfil) or CANCELLED (release); repeats are no-ops.
+
+    The status flip is a conditional UPDATE, so of any concurrent confirm/cancel
+    pair exactly one claims the order.
+    """
+    with write_tx() as conn:
+        if conn.execute("SELECT 1 FROM orders WHERE id=?", (order_id,)).fetchone() is None:
+            raise NotFound(f"Order {order_id} not found", {"order_id": order_id})
+        cur = conn.execute(
+            "UPDATE orders SET status=?, updated_at=? WHERE id=? AND status='RESERVED'",
+            (target, utcnow(), order_id),
+        )
+        if cur.rowcount == 0:
+            current = conn.execute("SELECT status FROM orders WHERE id=?", (order_id,)).fetchone()["status"]
+            if current == target:
+                return get_order_in(conn, order_id)
+            raise InvalidState(
+                f"Order {order_id} is {current} and cannot become {target}",
+                {"order_id": order_id, "current_status": current, "requested_status": target},
+            )
+        rows = conn.execute(
+            "SELECT l.product_id, r.warehouse_id, r.qty FROM reservations r"
+            " JOIN order_lines l ON l.id = r.order_line_id WHERE l.order_id=?"
+            " ORDER BY l.product_id, r.warehouse_id", (order_id,)
+        ).fetchall()
+        for r in rows:
+            if target == "CANCELLED":
+                _apply_delta(conn, r["product_id"], r["warehouse_id"], "RELEASE", r["qty"], -r["qty"],
+                             f"Released: order {order_id} cancelled", "ORDER", order_id)
+            else:
+                _apply_delta(conn, r["product_id"], r["warehouse_id"], "FULFIL", 0, -r["qty"],
+                             f"Fulfilled: order {order_id} confirmed", "ORDER", order_id)
+        return get_order_in(conn, order_id)
+
+
+def cancel_order(order_id: int) -> dict:
+    return _transition(order_id, "CANCELLED")
+
+
+def confirm_order(order_id: int) -> dict:
+    return _transition(order_id, "CONFIRMED")
+
+
+# ----------------------------------------------------------------- transfers
+def transfer_stock(
+    product_id: int, from_warehouse_id: int, to_warehouse_id: int, qty: int, note: Optional[str] = None
+) -> dict:
+    _check_qty(qty)
+    if from_warehouse_id == to_warehouse_id:
+        raise ValidationFailure("source and destination warehouse must differ")
+    with write_tx() as conn:
+        _require_product(conn, product_id)
+        _require_warehouse(conn, from_warehouse_id)
+        _require_warehouse(conn, to_warehouse_id)
+        src = conn.execute(
+            "SELECT available_qty, reserved_qty FROM stock_levels WHERE product_id=? AND warehouse_id=?",
+            (product_id, from_warehouse_id),
+        ).fetchone()
+        avail = src["available_qty"] if src else 0
+        if avail < qty:
+            raise InsufficientStock(
+                "Source warehouse has insufficient available stock (reserved stock cannot be transferred)",
+                {"product_id": product_id, "warehouse_id": from_warehouse_id, "requested": qty,
+                 "available_qty": avail, "reserved_qty": src["reserved_qty"] if src else 0},
+            )
+        tid = conn.execute(
+            "INSERT INTO transfers(product_id, from_warehouse_id, to_warehouse_id, qty, note, created_at)"
+            " VALUES (?,?,?,?,?,?)",
+            (product_id, from_warehouse_id, to_warehouse_id, qty, note, utcnow()),
+        ).lastrowid
+        out_id = _apply_delta(conn, product_id, from_warehouse_id, "TRANSFER_OUT", -qty, 0,
+                              f"Transfer {tid} to warehouse {to_warehouse_id}", "TRANSFER", tid)
+        in_id = _apply_delta(conn, product_id, to_warehouse_id, "TRANSFER_IN", qty, 0,
+                             f"Transfer {tid} from warehouse {from_warehouse_id}", "TRANSFER", tid)
+        t = _transfer_in(conn, tid)
+        t["out_movement_id"], t["in_movement_id"] = out_id, in_id
+        return t
+
+
+def _transfer_in(conn, tid: int) -> dict:
+    r = conn.execute("SELECT * FROM transfers WHERE id=?", (tid,)).fetchone()
+    if r is None:
+        raise NotFound(f"Transfer {tid} not found", {"transfer_id": tid})
+    t = dict(r)
+    mv = conn.execute(
+        "SELECT id, type FROM stock_movements WHERE ref_type='TRANSFER' AND ref_id=?", (tid,)
+    ).fetchall()
+    for m in mv:
+        t["out_movement_id" if m["type"] == "TRANSFER_OUT" else "in_movement_id"] = m["id"]
+    return t
+
+
+def get_transfer(transfer_id: int) -> dict:
+    with read_conn() as conn:
+        return _transfer_in(conn, transfer_id)
+
+
+def list_transfers(product_id: Optional[int] = None, limit: int = 100, offset: int = 0) -> dict:
+    limit, offset = _page(limit, offset)
+    clause, params = (" WHERE product_id=?", [product_id]) if product_id is not None else ("", [])
+    with read_conn() as conn:
+        total = conn.execute("SELECT COUNT(*) FROM transfers" + clause, params).fetchone()[0]
+        ids = [r["id"] for r in conn.execute(
+            "SELECT id FROM transfers" + clause + " ORDER BY id DESC LIMIT ? OFFSET ?", params + [limit, offset])]
+        return {"items": [_transfer_in(conn, i) for i in ids], "total": total, "limit": limit, "offset": offset}
+
+
+# -------------------------------------------------------------------- alerts
+def low_stock_alerts(
+    warehouse_id: Optional[int] = None, product_id: Optional[int] = None, aggregate: bool = False
+) -> dict:
+    """Levels with available_qty <= reorder_threshold, most severe first.
+
+    deficit = threshold - available. aggregate=True sums across warehouses per product.
+    """
+    where, params = [], []
+    if warehouse_id is not None:
+        where.append("s.warehouse_id = ?"); params.append(warehouse_id)
+    if product_id is not None:
+        where.append("s.product_id = ?"); params.append(product_id)
+    clause = (" WHERE " + " AND ".join(where)) if where else ""
+    with read_conn() as conn:
+        if aggregate:
+            rows = conn.execute(
+                "SELECT s.product_id, p.sku, p.name AS product_name, SUM(s.available_qty) AS available_qty,"
+                " SUM(s.reserved_qty) AS reserved_qty, SUM(s.reorder_threshold) AS reorder_threshold"
+                " FROM stock_levels s JOIN products p ON p.id = s.product_id" + clause +
+                " GROUP BY s.product_id HAVING SUM(s.available_qty) <= SUM(s.reorder_threshold)", params
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT s.product_id, p.sku, p.name AS product_name, s.warehouse_id, w.code AS warehouse_code,"
+                " s.available_qty, s.reserved_qty, s.reorder_threshold FROM stock_levels s"
+                " JOIN products p ON p.id = s.product_id JOIN warehouses w ON w.id = s.warehouse_id"
+                + clause + (" AND" if clause else " WHERE") + " s.available_qty <= s.reorder_threshold", params
+            ).fetchall()
+    items = []
+    for r in rows:
+        d = dict(r)
+        d["deficit"] = d["reorder_threshold"] - d["available_qty"]
+        d["severity"] = "OUT_OF_STOCK" if d["available_qty"] == 0 else "LOW"
+        items.append(d)
+    items.sort(key=lambda d: (-d["deficit"], d["product_id"], d.get("warehouse_id") or 0))
+    return {"count": len(items), "items": items}
+
+
+# ----------------------------------------------------------------- reconcile
+def reconcile() -> dict:
+    """Verify SUM(movement deltas) == current quantities for every stock level."""
+    with read_conn() as conn:
+        checked = conn.execute("SELECT COUNT(*) FROM stock_levels").fetchone()[0]
+        drift = conn.execute(
+            "SELECT s.product_id, s.warehouse_id, s.available_qty, s.reserved_qty,"
+            " COALESCE(SUM(m.available_delta),0) AS ledger_available,"
+            " COALESCE(SUM(m.reserved_delta),0) AS ledger_reserved"
+            " FROM stock_levels s LEFT JOIN stock_movements m"
+            " ON m.product_id = s.product_id AND m.warehouse_id = s.warehouse_id"
+            " GROUP BY s.product_id, s.warehouse_id"
+            " HAVING s.available_qty <> ledger_available OR s.reserved_qty <> ledger_reserved"
+        ).fetchall()
+    return {"consistent": not drift, "checked_levels": checked, "drift": [dict(r) for r in drift]}
